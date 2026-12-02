@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { CuentaCobroResult } from '../types';
+import { calcularMultiploSuperior50 } from '../utils/billingMath';
 import { Printer, Download, Building2, FileArchive, CheckCircle2, FileText } from 'lucide-react';
 import { CamarcaLogo } from './CamarcaLogo';
 import { numeroALetras } from '../utils/numeroALetras';
@@ -235,8 +236,11 @@ export const CuentaCobroDocument: React.FC<CuentaCobroDocumentProps> = ({
           const variableGestion = item.valorVariable ?? 0;
           const isGrossUp = !!item.grossUpAplicado;
           const pRet = item.porcentajeRetencion || 1;
-          const retef1 = isGrossUp ? 0 : (item.retef1 ?? item.retencionValor ?? Math.round((cargoBasico + subsidioInternet + variableGestion) * (pRet / 100)));
-          const neto = isGrossUp ? (cargoBasico + subsidioInternet + variableGestion) : (item.valorNeto ?? (cargoBasico + subsidioInternet + variableGestion - retef1));
+          const subtotalBruto = cargoBasico + subsidioInternet + variableGestion;
+          const retefExacto = isGrossUp ? 0 : Math.round(subtotalBruto * (pRet / 100) * 100) / 100;
+          const retef1 = isGrossUp ? 0 : (item.retef1 ?? item.retencionValor ?? Math.round(retefExacto));
+          const netoCalculado50 = calcularMultiploSuperior50(subtotalBruto - (isGrossUp ? 0 : (item.retef1 ?? item.retencionValor ?? retefExacto)));
+          const neto = item.valorNeto !== undefined && item.valorNeto !== null ? item.valorNeto : netoCalculado50;
 
           const pageNum = item.numeroConsecutivo || (idx + 1);
           const totalPages = item.totalPaginas || listaCuentas.length;

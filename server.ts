@@ -6853,13 +6853,14 @@ app.post('/api/admin/cuentas-cobro', requireAdmin, async (req, res) => {
         let valorNeto: number;
 
         if (aplicarGrossUp) {
-          valorNeto = cargoBasicoDisplay + admisionSipost + valorVariable;
+          pagoTotal = redondear2Decimales(cargoBasicoDisplay + admisionSipost + valorVariable);
           retef1 = 0;
-          pagoTotal = valorNeto;
+          valorNeto = calcularMultiploSuperior50(pagoTotal);
         } else {
-          pagoTotal = cargoBasicoDisplay + admisionSipost + valorVariable;
-          retef1 = Math.round(pagoTotal * (pRetencion / 100));
-          valorNeto = pagoTotal - retef1;
+          pagoTotal = redondear2Decimales(cargoBasicoDisplay + admisionSipost + valorVariable);
+          const retefExacto = redondear2Decimales(pagoTotal * (pRetencion / 100));
+          retef1 = Math.round(retefExacto);
+          valorNeto = calcularMultiploSuperior50(pagoTotal - retefExacto);
         }
 
         return {
@@ -6995,7 +6996,7 @@ app.get('/api/admin/download-plantilla-cuentas', (req, res) => {
       'VALOR VARIABLE': 12500,
       'PAGO TOTAL': 1412500,
       'RETEF 1%': 14125,
-      'NETO A PAGAR': 1398375,
+      'NETO A PAGAR': 1398400,
       'ENCARGADO': 'CARLOS ALBERTO GOMEZ',
       'CEDULA': '1094883412',
       'DIRECCION': 'CARRERA 15 # 22-10 GIRON',
@@ -7004,6 +7005,9 @@ app.get('/api/admin/download-plantilla-cuentas', (req, res) => {
   ];
 
   const worksheet = XLSX.utils.json_to_sheet(sampleData);
+  // Aplicar fórmula oficial =MULTIPLO.SUPERIOR(REDONDEAR(I2-J2;2);50) en columna K (NETO A PAGAR)
+  worksheet['K2'] = { t: 'n', f: 'CEILING(ROUND(I2-J2,2),50)', v: 0 };
+  worksheet['K3'] = { t: 'n', f: 'CEILING(ROUND(I3-J3,2),50)', v: 1398400 };
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Plantilla Cuentas de Cobro');
 
@@ -7017,11 +7021,52 @@ app.get('/api/admin/download-plantilla-cuentas', (req, res) => {
   res.end(Buffer.from(excelBuffer));
 });
 
-// Helper function to clean numeric excel cell values
+// Helper: redondeo a 2 decimales equivalente a REDONDEAR(x;2) de Excel
+function redondear2Decimales(valor: number): number {
+  if (!Number.isFinite(valor)) return 0;
+  return Math.round((valor + (valor >= 0 ? 1e-9 : -1e-9)) * 100) / 100;
+}
+
+// Helper: equivale exactamente a =MULTIPLO.SUPERIOR(REDONDEAR(I2-J2;2);50)
+function calcularMultiploSuperior50(valor: number): number {
+  const redondeado = redondear2Decimales(valor);
+  if (redondeado <= 0) return 0;
+  const centavos = Math.round(redondeado * 100);
+  return Math.ceil(centavos / 5000) * 50;
+}
+
+// Helper function to clean numeric excel cell values (preserva decimales y soporta formatos CO/US)
 function parseNumeric(val: any): number {
-  if (typeof val === 'number') return val;
-  if (!val) return 0;
-  const clean = String(val).replace(/[^0-9.-]/g, '');
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (val === undefined || val === null) return 0;
+  let str = String(val).trim().replace(/[$\s]/g, '');
+  if (!str) return 0;
+
+  const hasComma = str.includes(',');
+  const hasDot = str.includes('.');
+
+  if (hasComma && hasDot) {
+    if (str.lastIndexOf(',') > str.lastIndexOf('.')) {
+      // Formato colombiano: 1.398.400,50
+      str = str.replace(/\./g, '').replace(',', '.');
+    } else {
+      // Formato US: 1,398,400.50
+      str = str.replace(/,/g, '');
+    }
+  } else if (hasComma) {
+    if (/^-?\d+,\d{1,2}$/.test(str)) {
+      str = str.replace(',', '.');
+    } else {
+      str = str.replace(/,/g, '');
+    }
+  } else if (hasDot) {
+    const dotCount = (str.match(/\./g) || []).length;
+    if (dotCount > 1 || /^-?\d{1,3}\.\d{3}$/.test(str)) {
+      str = str.replace(/\./g, '');
+    }
+  }
+
+  const clean = str.replace(/[^0-9.-]/g, '');
   const parsed = parseFloat(clean);
   return isNaN(parsed) ? 0 : parsed;
 }
@@ -7192,16 +7237,39 @@ app.post('/api/admin/upload-cuentas-cobro-excel', uploadExcel.any(), requireAdmi
       });
     }
 
-    validRows.forEach(({ row, filaNum, originalIndex }, index) => {
-      const rawConsecutivo = getValFlex(row, ['N°', 'NO', 'N', 'NUM', 'NUMERO', 'ITEM', 'CONSECUTIVO', 'ORDEN', 'A'], [0]);
-      const consecutivoVal = parseNumeric(rawConsecutivo) || (index + 1);
+    // Parse optional manual value validation decisions submitted by admin
+    let validacionesManualesMap: Map<number, {
+      filaNum: number;
+      municipio: string;
+      accion: 'usar_calculado' | 'usar_excel' | 'manual';
+      valorNetoManual?: number;
+      pagoTotalManual?: number;
+      retefManual?: number;
+      observacion?: string;
+    }> | null = null;
 
+    if (req.body?.validacionesManualesValores) {
+      try {
+        const parsed =
+          typeof req.body.validacionesManualesValores === 'string'
+            ? JSON.parse(req.body.validacionesManualesValores)
+            : req.body.validacionesManualesValores;
+        if (Array.isArray(parsed)) {
+          validacionesManualesMap = new Map();
+          parsed.forEach((dec: any) => {
+            if (dec && typeof dec.filaNum === 'number') {
+              validacionesManualesMap!.set(dec.filaNum, dec);
+            }
+          });
+        }
+      } catch (e) {
+        console.warn('[Excel Upload] No se pudieron parsear validacionesManualesValores:', e);
+      }
+    }
+
+    const extractRowFinancials = (row: any, index: number) => {
       const municipio = String(getValFlex(row, ['MUNICIPIO', 'LOCALIDAD', 'CIUDAD', 'EXPENDIO'], [3]) || `MUNICIPIO ${index + 1}`).trim();
-      
-      // COLUMNA F: CARGO BASICO (Index 5) - Tomado exclusivamente del Excel de generación de cuentas de cobro
       const cargoBasico = parseNumeric(getValFlex(row, ['CARGO BASICO', 'CARGOBASICO', 'CARGO BÁSICO', 'CARGO_BASICO', 'BASICO', 'VALOR MENSUAL', 'VALOR'], [5]));
-
-      // COLUMNA G: SUBSIDIO DE INTERNET USO DE SIPOST (Index 6)
       const admisionSipost = parseNumeric(getValFlex(row, [
         'SUBSIDIO DE INTERNET USO DE SIPOST',
         'SUBSIDIO DE INTERNET',
@@ -7212,10 +7280,8 @@ app.post('/api/admin/upload-cuentas-cobro-excel', uploadExcel.any(), requireAdmi
         'ADMISIONSIPOST',
         'ADMISION_SIPOST',
         'USO DE SIPOST',
-        'USO SIPOST'
+        'USO SIPOST',
       ]));
-
-      // COLUMNA H: VARIABLE GESTION DE PIEZAS POSTALES, LISTAS DE CORREO, ADMISION CREDITO (Index 7)
       const valorVariable = parseNumeric(getValFlex(row, [
         'VARIABLE GESTION DE PIEZAS POSTALES, LISTAS DE CORREO, ADMISION CREDITO- SI APLICA',
         'VARIABLE GESTION DE PIEZAS POSTALES',
@@ -7223,8 +7289,142 @@ app.post('/api/admin/upload-cuentas-cobro-excel', uploadExcel.any(), requireAdmi
         'VALOR VARIABLE',
         'VALORVARIABLE',
         'VALOR_VARIABLE',
-        'VARIABLE'
+        'VARIABLE',
       ]));
+
+      const rawPagoTotal = getValFlex(row, ['PAGO TOTAL', 'PAGOTOTAL', 'PAGO_TOTAL', 'PAGO', 'TOTAL PAGO', 'TOTAL']);
+      const hasPagoTotalExcel = rawPagoTotal !== '' && rawPagoTotal !== undefined && rawPagoTotal !== null;
+      const pagoTotalExcel = hasPagoTotalExcel ? parseNumeric(rawPagoTotal) : 0;
+
+      const rawRetef = getValFlex(row, ['RETEF 1%', 'RETEF1%', 'RETEF 1', 'RETEF', 'RETEFUENTE 1%', 'RETEFUENTE', 'RETENCION 1%', 'RETENCION', 'RETENCIÓN']);
+      const hasRetefExcel = rawRetef !== '' && rawRetef !== undefined && rawRetef !== null;
+      const retefExcel = hasRetefExcel ? parseNumeric(rawRetef) : 0;
+
+      const rawNeto = getValFlex(row, ['NETO A PAGAR', 'NETOAPAGAR', 'NETO_A_PAGAR', 'VALOR NETO', 'NETO']);
+      const hasNetoExcel = rawNeto !== '' && rawNeto !== undefined && rawNeto !== null;
+      const netoExcel = hasNetoExcel ? parseNumeric(rawNeto) : 0;
+
+      const pagoTotalSuma = redondear2Decimales(cargoBasico + admisionSipost + valorVariable);
+      const retefEsperadoExacto = aplicarGrossUp ? 0 : redondear2Decimales(pagoTotalSuma * (pRetencion / 100));
+      const retefParaFormula =
+        !aplicarGrossUp && hasRetefExcel && Math.abs(retefExcel - retefEsperadoExacto) <= 1
+          ? retefExcel
+          : retefEsperadoExacto;
+      const netoSinRedondeo = redondear2Decimales(pagoTotalSuma - retefParaFormula);
+      const valorNetoEsperado = calcularMultiploSuperior50(netoSinRedondeo);
+
+      // Si no vino columna J en Excel, tolerar equivalencia entre retención exacta vs redondeada al entero
+      const valorNetoConRetefEntera = calcularMultiploSuperior50(
+        redondear2Decimales(pagoTotalSuma - Math.round(retefEsperadoExacto))
+      );
+
+      const tieneDiferenciaPagoTotal =
+        !aplicarGrossUp && hasPagoTotalExcel && Math.abs(pagoTotalExcel - pagoTotalSuma) > 1;
+      const tieneDiferenciaRetef =
+        !aplicarGrossUp && hasRetefExcel && Math.abs(retefExcel - retefEsperadoExacto) > 1;
+      const tieneDiferenciaNeto =
+        hasNetoExcel &&
+        Math.abs(netoExcel - valorNetoEsperado) > 0.01 &&
+        !(!hasRetefExcel && !aplicarGrossUp && Math.abs(netoExcel - valorNetoConRetefEntera) <= 0.01);
+
+      return {
+        municipio,
+        cargoBasico,
+        admisionSipost,
+        valorVariable,
+        hasPagoTotalExcel,
+        pagoTotalExcel,
+        hasRetefExcel,
+        retefExcel,
+        hasNetoExcel,
+        netoExcel,
+        pagoTotalSuma,
+        retefEsperadoExacto,
+        retefParaFormula,
+        netoSinRedondeo,
+        valorNetoEsperado,
+        tieneDiferenciaPagoTotal,
+        tieneDiferenciaRetef,
+        tieneDiferenciaNeto,
+      };
+    };
+
+    // 2. Check for mathematical/value discrepancies against =MULTIPLO.SUPERIOR(REDONDEAR(I2-J2;2);50)
+    const allValueDiscrepancies: any[] = [];
+    validRows.forEach(({ row, filaNum }, index) => {
+      const f = extractRowFinancials(row, index);
+      if (f.tieneDiferenciaPagoTotal || f.tieneDiferenciaRetef || f.tieneDiferenciaNeto) {
+        const motivos: string[] = [];
+        if (f.tieneDiferenciaPagoTotal) {
+          motivos.push(
+            `Pago Total Excel ($${f.pagoTotalExcel.toLocaleString('es-CO')}) ≠ Suma F+G+H ($${f.pagoTotalSuma.toLocaleString('es-CO')})`
+          );
+        }
+        if (f.tieneDiferenciaRetef) {
+          motivos.push(
+            `Retefuente Excel ($${f.retefExcel.toLocaleString('es-CO')}) ≠ ${pRetencion}% calculado ($${f.retefEsperadoExacto.toLocaleString('es-CO')})`
+          );
+        }
+        if (f.tieneDiferenciaNeto) {
+          motivos.push(
+            `Neto Excel ($${f.netoExcel.toLocaleString('es-CO')}) ≠ Fórmula .50 ($${f.valorNetoEsperado.toLocaleString('es-CO')})`
+          );
+        }
+
+        const encExcel = String(getValFlex(row, ['ENCARGADO', 'NOMBRE', 'TITULAR', 'RESPONSABLE', 'NOMBRE DEL ENCARGADO']) || '').trim();
+        const cedExcel = String(getValFlex(row, ['CEDULA', 'CÉDULA', 'NIT', 'IDENTIFICACION', 'DOCUMENTO']) || '').trim();
+        const target = db.expendios.find((e) =>
+          e.municipio?.toLowerCase() === f.municipio.toLowerCase() ||
+          e.localidad?.toLowerCase() === f.municipio.toLowerCase()
+        );
+
+        allValueDiscrepancies.push({
+          id: `val-disc-${filaNum}-${index}`,
+          filaNum,
+          municipio: f.municipio,
+          encargado: encExcel || target?.encargado || '',
+          cedula: cedExcel || target?.cedula || '',
+          cargoBasico: f.cargoBasico,
+          admisionSipost: f.admisionSipost,
+          valorVariable: f.valorVariable,
+          pagoTotalExcel: f.hasPagoTotalExcel ? f.pagoTotalExcel : null,
+          pagoTotalCalculado: f.pagoTotalSuma,
+          retefExcel: f.hasRetefExcel ? f.retefExcel : null,
+          retefCalculado: f.retefEsperadoExacto,
+          netoSinRedondeo: f.netoSinRedondeo,
+          netoCalculadoRedondeado50: f.valorNetoEsperado,
+          netoExcel: f.hasNetoExcel ? f.netoExcel : null,
+          diferenciaNeto: f.hasNetoExcel ? redondear2Decimales(f.netoExcel - f.valorNetoEsperado) : 0,
+          motivos,
+          tieneDiferenciaPagoTotal: f.tieneDiferenciaPagoTotal,
+          tieneDiferenciaRetef: f.tieneDiferenciaRetef,
+          tieneDiferenciaNeto: f.tieneDiferenciaNeto,
+        });
+      }
+    });
+
+    // If value discrepancies exist and admin has not yet manually validated them, prompt manual validation modal
+    if (allValueDiscrepancies.length > 0 && !validacionesManualesMap) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch (e) {}
+
+      return res.json({
+        success: false,
+        requiereValidacionValores: true,
+        discrepanciasValores: allValueDiscrepancies,
+        totalDiscrepanciasValores: allValueDiscrepancies.length,
+        formulaAplicada: '=MULTIPLO.SUPERIOR(REDONDEAR(I2-J2;2);50)',
+        message: `Se detectaron ${allValueDiscrepancies.length} registro(s) con diferencias de valores frente a la fórmula =MULTIPLO.SUPERIOR(REDONDEAR(I2-J2;2);50). Valida los valores manualmente para continuar.`,
+      });
+    }
+
+    validRows.forEach(({ row, filaNum }, index) => {
+      const rawConsecutivo = getValFlex(row, ['N°', 'NO', 'N', 'NUM', 'NUMERO', 'ITEM', 'CONSECUTIVO', 'ORDEN', 'A'], [0]);
+      const consecutivoVal = parseNumeric(rawConsecutivo) || (index + 1);
+
+      const f = extractRowFinancials(row, index);
+      const { municipio, cargoBasico, admisionSipost, valorVariable } = f;
 
       const targetExp = db.expendios.find((e) =>
         e.municipio?.toLowerCase() === municipio.toLowerCase() ||
@@ -7236,40 +7436,47 @@ app.post('/api/admin/upload-cuentas-cobro-excel', uploadExcel.any(), requireAdmi
         if (valorVariable !== undefined && !isNaN(valorVariable)) targetExp.valorVariable = valorVariable;
       }
 
-      // COLUMNA I: PAGO TOTAL / SUMA TARGET
-      const pagoTotalExcel = parseNumeric(getValFlex(row, ['PAGO TOTAL', 'PAGOTOTAL', 'PAGO_TOTAL', 'PAGO', 'TOTAL PAGO', 'TOTAL']));
-      const pagoTotalSuma = cargoBasico + admisionSipost + valorVariable;
+      // Valores base aplicando la fórmula oficial =MULTIPLO.SUPERIOR(REDONDEAR(I2-J2;2);50)
+      let pagoTotal: number = f.pagoTotalSuma;
+      let retef1: number = aplicarGrossUp ? 0 : Math.round(f.retefParaFormula);
+      let valorNeto: number = f.valorNetoEsperado;
+      let validacionManualAplicada = false;
+      let observacionValidacionManual: string | undefined;
 
-      let pagoTotal: number;
-      let retef1: number;
-      let valorNeto: number;
-
-      // Regla de negocio Gross Up:
-      // VALOR CARGO BASICO + SUBSIDIO DE INTERNET USO DE SIPOST + VARIABLE GESTION = NETO A PAGAR
-      // NO SE TOMA EL VALOR DE LA RETENCIÓN CUANDO APLICA GROSS UP
-      if (aplicarGrossUp) {
-        valorNeto = cargoBasico + admisionSipost + valorVariable;
-        retef1 = 0;
-        pagoTotal = valorNeto;
-      } else {
-        pagoTotal = pagoTotalSuma;
-        retef1 = Math.round(pagoTotal * (pRetencion / 100));
-        valorNeto = pagoTotal - retef1;
+      // Si no vino columna J pero el neto del Excel cuadra con retención entera redondeada a .50, adoptarlo sin discrepancia
+      if (!f.hasRetefExcel && !aplicarGrossUp && f.hasNetoExcel && !f.tieneDiferenciaNeto) {
+        valorNeto = f.netoExcel;
       }
 
-      if (pagoTotalExcel > 0 && Math.abs(pagoTotalExcel - pagoTotalSuma) > 1 && !aplicarGrossUp) {
-        alertas.push(
-          `Fila ${filaNum} (${municipio}): El Pago Total registrado en Excel ($${pagoTotalExcel.toLocaleString('es-CO')}) no coincide con la suma Cargo Básico + Admisión Sipost + Valor Variable ($${pagoTotalSuma.toLocaleString('es-CO')}).`
-        );
-      }
-
-      // COLUMNA K: NETO A PAGAR
-      const netoExcel = parseNumeric(getValFlex(row, ['NETO A PAGAR', 'NETOAPAGAR', 'NETO_A_PAGAR', 'VALOR NETO', 'NETO']));
-
-      if (netoExcel > 0 && Math.abs(netoExcel - valorNeto) > 2 && !aplicarGrossUp) {
-        alertas.push(
-          `Fila ${filaNum} (${municipio}): El Neto a Pagar registrado en Excel ($${netoExcel.toLocaleString('es-CO')}) no coincide con el Neto calculado ($${valorNeto.toLocaleString('es-CO')}).`
-        );
+      const decisionManual = validacionesManualesMap?.get(filaNum);
+      if (decisionManual) {
+        validacionManualAplicada = true;
+        if (decisionManual.accion === 'usar_excel') {
+          if (f.hasPagoTotalExcel) pagoTotal = f.pagoTotalExcel;
+          if (!aplicarGrossUp && f.hasRetefExcel) retef1 = Math.round(f.retefExcel);
+          valorNeto = f.hasNetoExcel
+            ? f.netoExcel
+            : calcularMultiploSuperior50(pagoTotal - retef1);
+          observacionValidacionManual =
+            decisionManual.observacion || `Validación manual: se conservó el valor del Excel ($${valorNeto.toLocaleString('es-CO')}).`;
+          alertas.push(`Fila ${filaNum} (${municipio}): Validado manualmente conservando valor del Excel ($${valorNeto.toLocaleString('es-CO')}).`);
+        } else if (decisionManual.accion === 'manual' && typeof decisionManual.valorNetoManual === 'number' && Number.isFinite(decisionManual.valorNetoManual)) {
+          if (typeof decisionManual.pagoTotalManual === 'number' && Number.isFinite(decisionManual.pagoTotalManual)) {
+            pagoTotal = decisionManual.pagoTotalManual;
+          }
+          if (typeof decisionManual.retefManual === 'number' && Number.isFinite(decisionManual.retefManual)) {
+            retef1 = decisionManual.retefManual;
+          }
+          valorNeto = decisionManual.valorNetoManual;
+          observacionValidacionManual =
+            decisionManual.observacion || `Validación manual: valor ajustado por administrador ($${valorNeto.toLocaleString('es-CO')}).`;
+          alertas.push(`Fila ${filaNum} (${municipio}): Valor neto validado manualmente en $${valorNeto.toLocaleString('es-CO')}.`);
+        } else {
+          // usar_calculado
+          observacionValidacionManual =
+            decisionManual.observacion || `Validación manual: se aplicó fórmula MULTIPLO.SUPERIOR(..., 50) ($${valorNeto.toLocaleString('es-CO')}).`;
+          alertas.push(`Fila ${filaNum} (${municipio}): Validado manualmente aplicando fórmula .50 ($${valorNeto.toLocaleString('es-CO')}).`);
+        }
       }
 
       const encargadoExcel = String(getValFlex(row, ['ENCARGADO', 'NOMBRE', 'TITULAR', 'RESPONSABLE', 'NOMBRE DEL ENCARGADO']) || '').trim();
@@ -7340,6 +7547,8 @@ app.post('/api/admin/upload-cuentas-cobro-excel', uploadExcel.any(), requireAdmi
         empresaCamarca: 'CAMARCA SAS',
         fechaEmision: new Date().toISOString().split('T')[0],
         periodo: periodoActual,
+        validacionManualAplicada,
+        observacionValidacionManual,
       };
       cuentasGeneradas.push(itemResult);
     });
@@ -7674,13 +7883,20 @@ app.put('/api/admin/historial/:id', async (req, res) => {
       let valorNeto: number;
 
       if (isGrossUp) {
-        valorNeto = cargoBasico + admisionSipost + valorVariable;
+        pagoTotal = redondear2Decimales(cargoBasico + admisionSipost + valorVariable);
         retef1 = 0;
-        pagoTotal = valorNeto;
+        valorNeto =
+          updatedFields.valorNetoManual !== undefined && updatedFields.valorNetoManual !== null
+            ? Number(updatedFields.valorNetoManual)
+            : calcularMultiploSuperior50(pagoTotal);
       } else {
-        pagoTotal = cargoBasico + admisionSipost + valorVariable;
-        retef1 = Math.round(pagoTotal * (pRet / 100));
-        valorNeto = pagoTotal - retef1;
+        pagoTotal = redondear2Decimales(cargoBasico + admisionSipost + valorVariable);
+        const retefExacto = redondear2Decimales(pagoTotal * (pRet / 100));
+        retef1 = Math.round(retefExacto);
+        valorNeto =
+          updatedFields.valorNetoManual !== undefined && updatedFields.valorNetoManual !== null
+            ? Number(updatedFields.valorNetoManual)
+            : calcularMultiploSuperior50(pagoTotal - retefExacto);
       }
 
       const newCuentaData: CuentaCobroResult = {

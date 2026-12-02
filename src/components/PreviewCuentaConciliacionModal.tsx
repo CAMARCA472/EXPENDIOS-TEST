@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CuentaCobroResult, ExpendioData } from '../types';
 import { formatPesos } from '../utils/formatters';
+import { calcularMultiploSuperior50 } from '../utils/billingMath';
 import {
   FileCheck2,
   CheckCircle2,
@@ -59,8 +60,12 @@ export const PreviewCuentaConciliacionModal: React.FC<PreviewCuentaConciliacionM
   const isGrossUp = !!currentCuenta.grossUpAplicado;
   const pRet = currentCuenta.porcentajeRetencion || 1;
   const subtotalBruto = cargo + sipost + variable;
-  const retef = isGrossUp ? 0 : (currentCuenta.retef1 ?? currentCuenta.retencionValor ?? Math.round(subtotalBruto * (pRet / 100)));
-  const valorNeto = isGrossUp ? subtotalBruto : (currentCuenta.valorNeto ?? (subtotalBruto - retef));
+  const retefExacto = isGrossUp ? 0 : Math.round(subtotalBruto * (pRet / 100) * 100) / 100;
+  const retef = isGrossUp ? 0 : (currentCuenta.retef1 ?? currentCuenta.retencionValor ?? Math.round(retefExacto));
+  const valorNeto =
+    currentCuenta.valorNeto !== undefined && currentCuenta.valorNeto !== null
+      ? currentCuenta.valorNeto
+      : calcularMultiploSuperior50(subtotalBruto - (isGrossUp ? 0 : (currentCuenta.retef1 ?? currentCuenta.retencionValor ?? retefExacto)));
 
   // Buscar coincidencia en maestro de expendios
   const cleanCed = (currentCuenta.cedula || '').replace(/\D/g, '');

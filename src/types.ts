@@ -130,6 +130,8 @@ export interface CuentaCobroResult {
   soporteUrl?: string;
   cuenta?: string;
   tipoCuenta?: string;
+  validacionManualAplicada?: boolean;
+  observacionValidacionManual?: string;
 }
 
 export interface TrazabilidadExpendio {
@@ -515,6 +517,39 @@ export interface DiscrepanciaEncargadoItem {
 }
 
 export type ResolucionDiscrepanciasModo = 'actualizar_bd' | 'actualizar_archivo';
+
+export interface DiscrepanciaValorItem {
+  id: string;
+  filaNum: number;
+  municipio: string;
+  encargado: string;
+  cedula: string;
+  cargoBasico: number;
+  admisionSipost: number;
+  valorVariable: number;
+  pagoTotalExcel: number | null;
+  pagoTotalCalculado: number;
+  retefExcel: number | null;
+  retefCalculado: number;
+  netoSinRedondeo: number;
+  netoCalculadoRedondeado50: number;
+  netoExcel: number | null;
+  diferenciaNeto: number;
+  motivos: string[];
+  tieneDiferenciaPagoTotal: boolean;
+  tieneDiferenciaRetef: boolean;
+  tieneDiferenciaNeto: boolean;
+}
+
+export interface ValidacionManualValorDecision {
+  filaNum: number;
+  municipio: string;
+  accion: 'usar_calculado' | 'usar_excel' | 'manual';
+  valorNetoManual?: number;
+  pagoTotalManual?: number;
+  retefManual?: number;
+  observacion?: string;
+}
 
 export type ThemeMode = 'light' | 'dark';
 

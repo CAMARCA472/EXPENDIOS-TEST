@@ -17,6 +17,7 @@ import { PeriodoDescargaConfigCard } from './PeriodoDescargaConfigCard';
 import { HistorialDashboard } from './HistorialDashboard';
 import { CargarGenerarModal, CargarGenerarConfig } from './CargarGenerarModal';
 import { DiscrepanciasEncargadoModal } from './DiscrepanciasEncargadoModal';
+import { DiscrepanciasValoresModal } from './DiscrepanciasValoresModal';
 import { ConfirmarBorradoModal } from './ConfirmarBorradoModal';
 import { ConciliacionCuentasAIModal } from './ConciliacionCuentasAIModal';
 import { PreviewCuentaConciliacionModal } from './PreviewCuentaConciliacionModal';
@@ -33,7 +34,13 @@ import { EstadoConexion, notifyReportSaved } from './EstadoConexion';
 import { AwsS3ConnectionStatusPanel } from './AwsS3ConnectionStatusPanel';
 import { GoogleDrivePhotoBackupModule } from './GoogleDrivePhotoBackupModule';
 import { useAutoBackupGoogleDrive } from '../hooks/useAutoBackupGoogleDrive';
-import { DiscrepanciaEncargadoItem, ResolucionDiscrepanciasModo } from '../types';
+import {
+  DiscrepanciaEncargadoItem,
+  DiscrepanciaValorItem,
+  ResolucionDiscrepanciasModo,
+  ValidacionManualValorDecision,
+} from '../types';
+import { calcularMultiploSuperior50 } from '../utils/billingMath';
 import { downloadAuthenticatedFile } from '../utils/downloadHelper';
 import {
   Activity,
@@ -491,6 +498,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
   } | null>(null);
   const [resolviendoDiscrepancias, setResolviendoDiscrepancias] = useState<boolean>(false);
 
+  // Modal de Alerta y Validación Manual de Discrepancias de Valores (.50)
+  const [discrepanciasValoresModal, setDiscrepanciasValoresModal] = useState<{
+    isOpen: boolean;
+    discrepancias: DiscrepanciaValorItem[];
+    periodo: string;
+    config: CargarGenerarConfig;
+    file: File;
+    resolucionEncargado?: ResolucionDiscrepanciasModo;
+  } | null>(null);
+  const [resolviendoDiscrepanciasValores, setResolviendoDiscrepanciasValores] = useState<boolean>(false);
+
   // Modal de Borrado Seguro con Contraseña Maestra de Seguridad
   const [borradoModalConfig, setBorradoModalConfig] = useState<{
     isOpen: boolean;
@@ -744,6 +762,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
           return;
         }
 
+        // Check if manual value validation is needed (discrepancies against =MULTIPLO.SUPERIOR(REDONDEAR(I2-J2;2);50))
+        if (data.requiereValidacionValores) {
+          setDiscrepanciasValoresModal({
+            isOpen: true,
+            discrepancias: data.discrepanciasValores || [],
+            periodo: config.periodo,
+            config,
+            file: fileExcel,
+          });
+          setShowCargarGenerarModal(false);
+          return;
+        }
+
         if (data.success) {
           // Refresh history
           const resHist = await fetch('/api/admin/historial', {  });
@@ -810,6 +841,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
       });
 
       const data = await res.json();
+
+      // Si luego de resolver discrepancias de encargado hay diferencias de valores, abrir modal de validación manual
+      if (data.requiereValidacionValores) {
+        setDiscrepanciasValoresModal({
+          isOpen: true,
+          discrepancias: data.discrepanciasValores || [],
+          periodo: discrepanciasModal.periodo,
+          config: discrepanciasModal.config,
+          file: discrepanciasModal.file,
+          resolucionEncargado: modo,
+        });
+        setDiscrepanciasModal(null);
+        return;
+      }
+
       if (data.success) {
         // Refresh master expendios list if database was updated
         if (modo === 'actualizar_bd') {
@@ -822,6 +868,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
         const resHist = await fetch('/api/admin/historial', {  });
         const dataHist = await resHist.json();
         if (dataHist.success) setHistorial(dataHist.data);
+
+        if (discrepanciasModal.config.habilitarComoPeriodoDescarga) {
+          await handleActivarPeriodoDescarga(discrepanciasModal.config.periodo, true);
+        }
 
         if (discrepanciasModal.config.archivarAutomaticamente) {
           setCuentasGeneradas([]);
@@ -855,6 +905,81 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
       alert('Error de conexión con el servidor al resolver las discrepancias.');
     } finally {
       setResolviendoDiscrepancias(false);
+    }
+  };
+
+  // Handler for admin's manual value validation decisions
+  const handleConfirmarDiscrepanciasValores = async (decisiones: ValidacionManualValorDecision[]) => {
+    if (!discrepanciasValoresModal) return;
+    setResolviendoDiscrepanciasValores(true);
+    try {
+      const { file, config, resolucionEncargado } = discrepanciasValoresModal;
+      const formData = new FormData();
+      formData.append('excelFile', file);
+      formData.append('porcentajeRetencion', String(config.porcentajeRetencion));
+      formData.append('aplicarGrossUp', String(config.aplicarGrossUp));
+      formData.append('periodo', config.periodo);
+      formData.append('sobrescribir', String(config.sobrescribir));
+      formData.append('cargarAContabilidad', String(config.archivarAutomaticamente));
+      if (resolucionEncargado) {
+        formData.append('resolucionDiscrepancias', resolucionEncargado);
+      }
+      formData.append('validacionesManualesValores', JSON.stringify(decisiones));
+
+      const res = await fetch('/api/admin/upload-cuentas-cobro-excel', {
+        method: 'POST',
+        body: formData,
+      });
+
+      const data = await res.json();
+      if (data.success) {
+        if (resolucionEncargado === 'actualizar_bd') {
+          const resExp = await fetch('/api/expendios', {});
+          const dataExp = await resExp.json();
+          if (dataExp.success) setExpendios(dataExp.data);
+        }
+
+        const resHist = await fetch('/api/admin/historial', {});
+        const dataHist = await resHist.json();
+        if (dataHist.success) setHistorial(dataHist.data);
+
+        if (config.habilitarComoPeriodoDescarga) {
+          await handleActivarPeriodoDescarga(config.periodo, true);
+        }
+
+        if (data.alertas && Array.isArray(data.alertas)) {
+          setAlertasExcel(data.alertas);
+        }
+
+        if (config.archivarAutomaticamente) {
+          setCuentasGeneradas([]);
+          setResumenFinanciero(null);
+          setSelectedCuentasKeys([]);
+          setFileExcel(null);
+          setMensajeCobros(
+            `✅ ¡Cargue con validación manual completado! Se procesaron y archivaron ${data.data.length} cuentas para ${config.periodo} (${decisiones.length} valor(es) validados manualmente).`
+          );
+        } else {
+          setCuentasGeneradas(data.data);
+          if (data.resumenFinanciero) {
+            setResumenFinanciero(data.resumenFinanciero);
+          } else {
+            setResumenFinanciero(computeResumen(data.data, config.periodo));
+          }
+          setMensajeCobros(
+            `✅ ¡Cargue procesado con validación manual! Se generaron ${data.data.length} cuentas para ${config.periodo} (${decisiones.length} valor(es) validados manualmente).`
+          );
+          setFileExcel(null);
+        }
+        setDiscrepanciasValoresModal(null);
+      } else {
+        setErrorExcel(data.message || 'Error al procesar los valores validados.');
+      }
+    } catch (err) {
+      console.error('Error confirmando validación manual de valores:', err);
+      setErrorExcel('Error de conexión al confirmar la validación manual de valores.');
+    } finally {
+      setResolviendoDiscrepanciasValores(false);
     }
   };
 
@@ -932,7 +1057,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
         'VALOR VARIABLE': 12500,
         'PAGO TOTAL': 1412500,
         'RETEF 1%': 14125,
-        'NETO A PAGAR': 1398375,
+        'NETO A PAGAR': 1398400,
         'ENCARGADO': 'CARLOS ALBERTO GOMEZ',
         'CEDULA': '1094883412',
         'DIRECCION': 'CARRERA 15 # 22-10 GIRON',
@@ -941,6 +1066,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
     ];
 
     const worksheet = XLSX.utils.json_to_sheet(sampleData);
+    // Aplicar fórmula oficial =MULTIPLO.SUPERIOR(REDONDEAR(I2-J2;2);50) en columna K
+    worksheet['K2'] = { t: 'n', f: 'CEILING(ROUND(I2-J2,2),50)', v: 0 };
+    worksheet['K3'] = { t: 'n', f: 'CEILING(ROUND(I3-J3,2),50)', v: 1398400 };
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Plantilla Cuentas de Cobro');
     XLSX.writeFile(workbook, 'Plantilla_Cuentas_Cobro_CAMARCA.xlsx');
@@ -1075,8 +1203,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
     if (item.cuentaData) return item.cuentaData;
     const cargoBasico = item.monto || 0;
     const isGrossUp = !!aplicarGrossUp;
-    const retef1 = isGrossUp ? 0 : Math.round(cargoBasico * (porcentajeRetencion / 100));
-    const neto = isGrossUp ? cargoBasico : cargoBasico - retef1;
+    const retefExacto = isGrossUp ? 0 : Math.round(cargoBasico * (porcentajeRetencion / 100) * 100) / 100;
+    const retef1 = isGrossUp ? 0 : Math.round(retefExacto);
+    const neto = calcularMultiploSuperior50(cargoBasico - retefExacto);
     return {
       id: item.id,
       cedula: item.cedula,
@@ -2417,8 +2546,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
                   <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono text-[11px] font-bold">PAGO TOTAL</span>
                   <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono text-[11px] font-bold">RETEF 1%</span>
                 </div>
-                <div className="text-[11px] text-slate-500 pt-0.5">
-                  Opcionales: N°, CENTRO OPERATIVO, CENTRO DE ACOPIO, FUNCION, NETO A PAGAR, ENCARGADO, CEDULA, DIRECCION, TELEFONO.
+                <div className="text-[11px] text-slate-400 pt-0.5 space-y-1">
+                  <div>
+                    Opcionales: N°, CENTRO OPERATIVO, CENTRO DE ACOPIO, FUNCION, NETO A PAGAR, ENCARGADO, CEDULA, DIRECCION, TELEFONO.
+                  </div>
+                  <div className="text-emerald-300/90 flex items-center flex-wrap gap-1.5">
+                    <span className="font-semibold">Redondeo oficial activo:</span>
+                    <code className="px-1.5 py-0.5 rounded bg-slate-900 border border-emerald-500/30 text-emerald-300 font-mono text-[10px]">
+                      =MULTIPLO.SUPERIOR(REDONDEAR(I2-J2;2);50)
+                    </code>
+                    <span className="text-slate-400">• Si un valor no cuadra, se abrirá alerta para validación manual.</span>
+                  </div>
                 </div>
               </div>
 
@@ -5215,6 +5353,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
           isProcessing={resolviendoDiscrepancias}
           onResolver={handleResolverDiscrepanciasExcel}
           onClose={() => setDiscrepanciasModal(null)}
+        />
+      )}
+
+      {/* Render Discrepancias de Valores (Validación Manual .50) Modal */}
+      {discrepanciasValoresModal && (
+        <DiscrepanciasValoresModal
+          isOpen={discrepanciasValoresModal.isOpen}
+          discrepancias={discrepanciasValoresModal.discrepancias}
+          periodo={discrepanciasValoresModal.periodo}
+          isProcessing={resolviendoDiscrepanciasValores}
+          onConfirmar={handleConfirmarDiscrepanciasValores}
+          onClose={() => setDiscrepanciasValoresModal(null)}
         />
       )}
 
