@@ -267,13 +267,23 @@ interface GoogleDriveCredentialsFile {
   updatedAt?: string;
 }
 
+const DEFAULT_GOOGLE_OAUTH_CLIENT_ID = '1094702324887-rp4lbvga43esdfrgjvp00huuf2tihoit.apps.googleusercontent.com';
+let lastValidatedDriveToken = '';
+let lastValidatedDriveTokenAt = 0;
+
 function loadGoogleDriveCredentials(): GoogleDriveCredentialsFile | null {
   try {
     if (fs.existsSync(googleDriveCredsPath)) {
       const raw = fs.readFileSync(googleDriveCredsPath, 'utf-8');
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.accessToken === 'string' && parsed.accessToken.trim().length > 10) {
-        return parsed;
+      const hasAccess = typeof parsed?.accessToken === 'string' && parsed.accessToken.trim().length > 10;
+      const hasRefresh = typeof parsed?.refreshToken === 'string' && parsed.refreshToken.trim().length > 5;
+      if (parsed && (hasAccess || hasRefresh)) {
+        return {
+          ...parsed,
+          accessToken: hasAccess ? parsed.accessToken.trim() : '',
+          refreshToken: hasRefresh ? parsed.refreshToken.trim() : undefined,
+        };
       }
     }
   } catch (err) {
@@ -283,12 +293,14 @@ function loadGoogleDriveCredentials(): GoogleDriveCredentialsFile | null {
   // Respaldo secundario: db.config
   try {
     const db = loadDatabase();
-    if (db.config?.googleDriveAccessToken && db.config.googleDriveAccessToken.trim().length > 10) {
+    const hasAccess = typeof db.config?.googleDriveAccessToken === 'string' && db.config.googleDriveAccessToken.trim().length > 10;
+    const hasRefresh = typeof db.config?.googleDriveRefreshToken === 'string' && db.config.googleDriveRefreshToken.trim().length > 5;
+    if (hasAccess || hasRefresh) {
       return {
-        accessToken: db.config.googleDriveAccessToken.trim(),
-        refreshToken: db.config.googleDriveRefreshToken,
-        expiresAt: db.config.googleDriveTokenExpiresAt,
-        email: db.config.googleDriveAccountEmail,
+        accessToken: hasAccess ? db.config!.googleDriveAccessToken!.trim() : '',
+        refreshToken: hasRefresh ? db.config!.googleDriveRefreshToken!.trim() : undefined,
+        expiresAt: db.config?.googleDriveTokenExpiresAt,
+        email: db.config?.googleDriveAccountEmail,
         displayName: (db.config as any)?.googleDriveAccountName,
         updatedAt: new Date().toISOString(),
       };
@@ -298,18 +310,45 @@ function loadGoogleDriveCredentials(): GoogleDriveCredentialsFile | null {
   return null;
 }
 
-function saveGoogleDriveCredentials(creds: GoogleDriveCredentialsFile) {
+function writeGoogleDriveCredentialsLocal(creds: GoogleDriveCredentialsFile) {
   try {
     fs.writeFileSync(googleDriveCredsPath, JSON.stringify(creds, null, 2));
-    // Persistir de inmediato a PostgreSQL para resistir reinicios de contenedor y redeploys
-    saveDriveCredentialsToCloud(creds as any).catch(() => {});
   } catch (err) {
-    console.error('Error guardando google_drive_credentials.json:', err);
+    console.error('Error guardando google_drive_credentials.json localmente:', err);
   }
 }
 
+function saveGoogleDriveCredentials(creds: GoogleDriveCredentialsFile) {
+  writeGoogleDriveCredentialsLocal(creds);
+  // Persistir de inmediato en la bóveda cloud (S3) para resistir reinicios de contenedor y redeploys
+  saveDriveCredentialsToCloud(creds as any).catch(() => {});
+}
+
+async function saveGoogleDriveCredentialsAsync(creds: GoogleDriveCredentialsFile): Promise<void> {
+  writeGoogleDriveCredentialsLocal(creds);
+  await saveDriveCredentialsToCloud(creds as any);
+}
+
 function getOAuthClientId(): string {
-  return process.env.GOOGLE_OAUTH_CLIENT_ID || '1094702324887-rp4lbvga43esdfrgjvp00huuf2tihoit.apps.googleusercontent.com';
+  const envId = (process.env.GOOGLE_OAUTH_CLIENT_ID || '').trim();
+  if (envId) return envId;
+  try {
+    const db = loadDatabase();
+    const dbId = String((db.config as any)?.googleOAuthClientId || '').trim();
+    if (dbId) return dbId;
+  } catch {}
+  return DEFAULT_GOOGLE_OAUTH_CLIENT_ID;
+}
+
+function getOAuthClientSecret(): string {
+  const envSecret = (process.env.GOOGLE_OAUTH_CLIENT_SECRET || '').trim();
+  if (envSecret) return envSecret;
+  try {
+    const db = loadDatabase();
+    const dbSecret = String((db.config as any)?.googleOAuthClientSecret || '').trim();
+    if (dbSecret) return dbSecret;
+  } catch {}
+  return '';
 }
 
 async function refreshServerDriveToken(refreshTokenOverride?: string): Promise<{
@@ -322,13 +361,14 @@ async function refreshServerDriveToken(refreshTokenOverride?: string): Promise<{
   const db = loadDatabase();
   let refreshToken = (refreshTokenOverride || fileCreds?.refreshToken || db.config?.googleDriveRefreshToken)?.trim();
 
-  // Si no está en disco ni memoria, consultar directamente en PostgreSQL
+  // Si no está en disco ni memoria, consultar directamente en la bóveda cloud (S3)
   if (!refreshToken) {
     try {
       const cloudCreds = await loadDriveCredentialsFromCloud();
-      if (cloudCreds?.refreshToken) {
+      if (cloudCreds?.refreshToken && typeof cloudCreds.refreshToken === 'string' && cloudCreds.refreshToken.trim().length > 5) {
         refreshToken = cloudCreds.refreshToken.trim();
         fileCreds = cloudCreds;
+        writeGoogleDriveCredentialsLocal(cloudCreds);
       }
     } catch {}
   }
@@ -338,14 +378,19 @@ async function refreshServerDriveToken(refreshTokenOverride?: string): Promise<{
   }
 
   const clientId = getOAuthClientId();
-  const clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET || (db.config as any)?.googleOAuthClientSecret || '';
+  const clientSecret = getOAuthClientSecret();
+
+  if (!clientSecret) {
+    return {
+      success: false,
+      error: 'Falta la Clave Secreta de Cliente (Client Secret) en el servidor para renovar automáticamente el Refresh Token.',
+    };
+  }
 
   try {
     const bodyParams = new URLSearchParams();
     bodyParams.append('client_id', clientId);
-    if (clientSecret) {
-      bodyParams.append('client_secret', clientSecret);
-    }
+    bodyParams.append('client_secret', clientSecret);
     bodyParams.append('grant_type', 'refresh_token');
     bodyParams.append('refresh_token', refreshToken);
 
@@ -362,37 +407,47 @@ async function refreshServerDriveToken(refreshTokenOverride?: string): Promise<{
     if (!tokenRes.ok || !data.access_token) {
       const errorMsg = data.error_description || data.error || `HTTP ${tokenRes.status}`;
       console.warn('[OAuth2 Server] Fallo al renovar access token con refresh token:', errorMsg);
-      // Solo purgar si Google reporta explícitamente invalid_grant (revocado por el usuario)
+      // Solo purgar si Google reporta explícitamente invalid_grant (revocado por el usuario o expirado en modo Testing 7 días)
       if (data.error === 'invalid_grant' || (typeof errorMsg === 'string' && errorMsg.includes('invalid_grant'))) {
-        console.warn('[OAuth2 Server] Refresh token revocado por el usuario. Limpiando credenciales revocadas...');
+        console.warn('[OAuth2 Server] Refresh token revocado o expirado en Google (invalid_grant). Limpiando credenciales...');
         await purgeInvalidGoogleDriveCredentialsServer();
       }
       return { success: false, error: errorMsg };
     }
 
     const newAccessToken = data.access_token;
-    const expiresIn = data.expires_in || 3600;
+    const newRefreshToken = (typeof data.refresh_token === 'string' && data.refresh_token.trim().length > 5)
+      ? data.refresh_token.trim()
+      : refreshToken;
+    const expiresIn = Number(data.expires_in) || 3600;
     const expiresAt = Date.now() + expiresIn * 1000;
 
-    // Actualizar base de datos
+    // Actualizar base de datos con sincronización inmediata a la nube
     await mutateDatabase(async (database) => {
       if (!database.config) database.config = {} as any;
       database.config.googleDriveAccessToken = newAccessToken;
-      database.config.googleDriveRefreshToken = refreshToken;
+      database.config.googleDriveRefreshToken = newRefreshToken;
       database.config.googleDriveTokenExpiresAt = expiresAt;
-    });
+      if (fileCreds?.email && !database.config.googleDriveAccountEmail) {
+        database.config.googleDriveAccountEmail = fileCreds.email;
+      }
+      if (fileCreds?.displayName && !(database.config as any).googleDriveAccountName) {
+        (database.config as any).googleDriveAccountName = fileCreds.displayName;
+      }
+    }, { immediateCloudSync: true });
 
     const updatedCreds: GoogleDriveCredentialsFile = {
       accessToken: newAccessToken,
-      refreshToken: refreshToken,
+      refreshToken: newRefreshToken,
       expiresAt: expiresAt,
       email: fileCreds?.email || db.config?.googleDriveAccountEmail,
       displayName: fileCreds?.displayName || (db.config as any)?.googleDriveAccountName,
       updatedAt: new Date().toISOString(),
     };
 
-    saveGoogleDriveCredentials(updatedCreds);
-    await saveDriveCredentialsToCloud(updatedCreds);
+    await saveGoogleDriveCredentialsAsync(updatedCreds);
+    lastValidatedDriveToken = newAccessToken;
+    lastValidatedDriveTokenAt = Date.now();
 
     console.log(`[OAuth2 Server] Access token renovado exitosamente con Refresh Token. Vigencia: ${expiresIn}s.`);
     return { success: true, accessToken: newAccessToken, expiresIn };
@@ -407,7 +462,12 @@ async function isGoogleTokenValid(token: string): Promise<boolean> {
     const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token)}`);
     if (res.ok) {
       const data = (await res.json()) as any;
-      return !data.error && Number(data.expires_in) > 10;
+      const valid = !data.error && Number(data.expires_in) > 10;
+      if (valid) {
+        lastValidatedDriveToken = token;
+        lastValidatedDriveTokenAt = Date.now();
+      }
+      return valid;
     }
     return false;
   } catch {
@@ -417,6 +477,8 @@ async function isGoogleTokenValid(token: string): Promise<boolean> {
 
 async function purgeInvalidGoogleDriveCredentialsServer() {
   try {
+    lastValidatedDriveToken = '';
+    lastValidatedDriveTokenAt = 0;
     const credsPath = path.join(process.cwd(), 'data', 'google_drive_credentials.json');
     if (fs.existsSync(credsPath)) {
       try { fs.unlinkSync(credsPath); } catch {}
@@ -431,7 +493,7 @@ async function purgeInvalidGoogleDriveCredentialsServer() {
         delete db.config.googleDriveRefreshToken;
         delete db.config.googleDriveTokenExpiresAt;
       }
-    });
+    }, { immediateCloudSync: true });
     await clearDriveCredentialsFromCloud();
     console.log('[OAuth2 Server] Credenciales expiradas/inválidas de Google Drive eliminadas del servidor y base de datos.');
   } catch (err: any) {
@@ -441,36 +503,35 @@ async function purgeInvalidGoogleDriveCredentialsServer() {
 
 async function getOrRefreshDriveTokenServer(): Promise<string | null> {
   let fileCreds = loadGoogleDriveCredentials();
-  
-  // 1. Si no hay credenciales locales, cargar desde PostgreSQL
-  if (!fileCreds || !fileCreds.accessToken) {
+
+  // 1. Si faltan credenciales locales o el refreshToken, restaurar desde la bóveda cloud (S3)
+  if (!fileCreds || !fileCreds.accessToken || !fileCreds.refreshToken) {
     try {
       const cloudCreds = await loadDriveCredentialsFromCloud();
-      if (cloudCreds && cloudCreds.accessToken) {
-        fileCreds = cloudCreds;
-        saveGoogleDriveCredentials(cloudCreds);
+      const cloudHasAccess = typeof cloudCreds?.accessToken === 'string' && cloudCreds.accessToken.trim().length > 10;
+      const cloudHasRefresh = typeof cloudCreds?.refreshToken === 'string' && cloudCreds.refreshToken.trim().length > 5;
+      if (cloudCreds && (cloudHasAccess || cloudHasRefresh)) {
+        fileCreds = {
+          accessToken: cloudHasAccess ? cloudCreds.accessToken.trim() : (fileCreds?.accessToken || ''),
+          refreshToken: cloudHasRefresh ? cloudCreds.refreshToken.trim() : fileCreds?.refreshToken,
+          expiresAt: cloudCreds.expiresAt || fileCreds?.expiresAt,
+          email: cloudCreds.email || fileCreds?.email,
+          displayName: cloudCreds.displayName || fileCreds?.displayName,
+          updatedAt: cloudCreds.updatedAt || new Date().toISOString(),
+        };
+        writeGoogleDriveCredentialsLocal(fileCreds);
       }
     } catch {}
   }
 
   const db = loadDatabase();
-  let token = fileCreds?.accessToken || db.config?.googleDriveAccessToken || null;
-  let expiresAt = fileCreds?.expiresAt || db.config?.googleDriveTokenExpiresAt;
-  let refreshToken = (fileCreds?.refreshToken || db.config?.googleDriveRefreshToken)?.trim();
+  const token = (fileCreds?.accessToken || db.config?.googleDriveAccessToken || '').trim() || null;
+  const expiresAt = fileCreds?.expiresAt || db.config?.googleDriveTokenExpiresAt || 0;
+  const refreshToken = (fileCreds?.refreshToken || db.config?.googleDriveRefreshToken || '').trim() || null;
 
-  // Si no tenemos refreshToken en memoria/disco, buscar en PostgreSQL
-  if (!refreshToken) {
-    try {
-      const cloudCreds = await loadDriveCredentialsFromCloud();
-      if (cloudCreds?.refreshToken) {
-        refreshToken = cloudCreds.refreshToken.trim();
-      }
-    } catch {}
-  }
-
-  // 2. Si el token expiró o está por expirar y tenemos refresh token, renovar automáticamente
+  // 2. Si el token expiró o está por expirar (< 5 min) y tenemos refresh token, renovar automáticamente
   if (refreshToken) {
-    if (!token || !expiresAt || expiresAt <= (Date.now() + 180000)) {
+    if (!token || !expiresAt || expiresAt <= Date.now() + 5 * 60 * 1000) {
       console.log('[OAuth2 Server] Renovando token de Google Drive automáticamente con Refresh Token...');
       const refreshRes = await refreshServerDriveToken(refreshToken);
       if (refreshRes.success && refreshRes.accessToken) {
@@ -479,22 +540,31 @@ async function getOrRefreshDriveTokenServer(): Promise<string | null> {
     }
   }
 
-  // 3. Validar token existente contra Google si no tiene refreshToken
+  // 3. Si el token fue validado recientemente (< 5 min) y todavía tiene vigencia > 5 min, evitar llamadas repetidas a tokeninfo
+  if (
+    token &&
+    token === lastValidatedDriveToken &&
+    Date.now() - lastValidatedDriveTokenAt < 5 * 60 * 1000 &&
+    expiresAt > Date.now() + 5 * 60 * 1000
+  ) {
+    return token;
+  }
+
+  // 4. Validar token existente contra Google
   if (token) {
     const isValid = await isGoogleTokenValid(token);
     if (isValid) {
       return token;
     }
-    // Si no es válido pero tenemos refresh token, intentar renovar antes de considerar error
+    // Si no es válido pero tenemos refresh token, intentar renovar antes de considerar desconectado
     if (refreshToken) {
-      console.log('[OAuth2 Server] Token no válido en tokeninfo, intentando renovación con Refresh Token...');
+      console.log('[OAuth2 Server] Token expirado en tokeninfo, renovando automáticamente con Refresh Token...');
       const refreshRes = await refreshServerDriveToken(refreshToken);
       if (refreshRes.success && refreshRes.accessToken) {
         return refreshRes.accessToken;
       }
     }
-    // Preservar la sesión configurada y no purgar automáticamente para prevenir desconexiones accidentales
-    console.warn('[OAuth2 Server] Token de Google Drive expirado o pendiente de renovación por el cliente.');
+    console.warn('[OAuth2 Server] Token de Google Drive expirado y sin Refresh Token activo.');
   }
 
   return null;
@@ -509,7 +579,7 @@ function getActiveDriveTokenServer(): string | null {
   return db.config?.googleDriveAccessToken || null;
 }
 
-// Conectar proveedor de token renovable desde PostgreSQL al worker de Google Drive
+// Conectar proveedor de token renovable desde la bóveda cloud al worker de Google Drive
 registerDriveTokenProvider(async () => {
   return await getOrRefreshDriveTokenServer();
 });
@@ -5824,19 +5894,26 @@ app.get('/api/admin/google-drive/token', async (req, res) => {
   const db = loadDatabase();
   const activeToken = token;
   const refreshToken = (creds?.refreshToken || db.config?.googleDriveRefreshToken)?.trim();
+  const hasRefreshToken = Boolean(refreshToken);
+  const hasToken = Boolean(activeToken);
   const email = creds?.email || db.config?.googleDriveAccountEmail;
   const displayName = creds?.displayName || (db.config as any)?.googleDriveAccountName;
   const expiresAt = creds?.expiresAt || db.config?.googleDriveTokenExpiresAt;
+  const activeClientId = getOAuthClientId();
+  const hasClientSecret = Boolean(getOAuthClientSecret());
+
   res.json({
     success: true,
-    hasToken: Boolean(activeToken),
+    hasToken,
     accessToken: activeToken || null,
-    hasRefreshToken: Boolean(refreshToken),
-    expiresAt: activeToken ? (expiresAt || null) : null,
-    email: activeToken ? (email || null) : null,
-    displayName: activeToken ? (displayName || null) : null,
-    googleOAuthClientId: (db.config as any)?.googleOAuthClientId || '',
-    googleOAuthClientSecret: (db.config as any)?.googleOAuthClientSecret || '',
+    hasRefreshToken,
+    hasClientSecret,
+    connectionMode: hasRefreshToken ? 'permanent_offline' : (hasToken ? 'temporary_1h' : 'disconnected'),
+    expiresAt: hasToken ? (expiresAt || null) : null,
+    email: (hasToken || hasRefreshToken) ? (email || null) : null,
+    displayName: (hasToken || hasRefreshToken) ? (displayName || null) : null,
+    googleOAuthClientId: activeClientId,
+    activeClientId,
   });
 });
 
@@ -5852,55 +5929,78 @@ app.post('/api/admin/google-drive/set-token', async (req, res) => {
       database.config.googleDriveAccountEmail = '';
       (database.config as any).googleDriveAccountName = '';
       database.config.googleDriveTokenExpiresAt = 0;
-    });
+    }, { immediateCloudSync: true });
     return res.json({
       success: true,
       disconnected: true,
       hasToken: false,
+      hasRefreshToken: false,
       message: 'Cuenta de Google Drive desconectada exitosamente.',
     });
   }
 
-  if (!accessToken || typeof accessToken !== 'string' || accessToken.trim().length < 10) {
-    return res.status(400).json({ success: false, message: 'Se requiere accessToken válido.' });
-  }
-  const cleanToken = accessToken.trim();
+  const cleanToken = typeof accessToken === 'string' && accessToken.trim().length > 10 ? accessToken.trim() : '';
   const cleanRefreshToken = typeof refreshToken === 'string' && refreshToken.trim().length > 5 ? refreshToken.trim() : undefined;
+
+  if (!cleanToken && !cleanRefreshToken) {
+    return res.status(400).json({ success: false, message: 'Se requiere un accessToken o refreshToken válido.' });
+  }
+
   const db = loadDatabase();
-  const calculatedExpiresAt = expiresIn ? Date.now() + expiresIn * 1000 : (db.config?.googleDriveTokenExpiresAt || Date.now() + 3600 * 1000);
-  
+  let existingCreds = loadGoogleDriveCredentials();
+  if (!existingCreds?.refreshToken && !cleanRefreshToken) {
+    try {
+      const cloudCreds = await loadDriveCredentialsFromCloud();
+      if (cloudCreds?.refreshToken) {
+        existingCreds = { ...(existingCreds || { accessToken: '' }), ...cloudCreds };
+      }
+    } catch {}
+  }
+
+  const finalRefreshToken = cleanRefreshToken || existingCreds?.refreshToken || db.config?.googleDriveRefreshToken || undefined;
+  const finalAccessToken = cleanToken || existingCreds?.accessToken || db.config?.googleDriveAccessToken || '';
+  const calculatedExpiresAt = cleanToken
+    ? (expiresIn ? Date.now() + Number(expiresIn) * 1000 : Date.now() + 3600 * 1000)
+    : (existingCreds?.expiresAt || db.config?.googleDriveTokenExpiresAt || 0);
+  const finalEmail = email || existingCreds?.email || db.config?.googleDriveAccountEmail || '';
+  const finalDisplayName = displayName || existingCreds?.displayName || (db.config as any)?.googleDriveAccountName || '';
+
   await mutateDatabase(async (database) => {
     if (!database.config) database.config = {} as any;
-    database.config.googleDriveAccessToken = cleanToken;
-    if (cleanRefreshToken) database.config.googleDriveRefreshToken = cleanRefreshToken;
-    if (email) database.config.googleDriveAccountEmail = email;
-    if (displayName) (database.config as any).googleDriveAccountName = displayName;
-    database.config.googleDriveTokenExpiresAt = calculatedExpiresAt;
-  });
+    if (finalAccessToken) database.config.googleDriveAccessToken = finalAccessToken;
+    if (finalRefreshToken) database.config.googleDriveRefreshToken = finalRefreshToken;
+    if (finalEmail) database.config.googleDriveAccountEmail = finalEmail;
+    if (finalDisplayName) (database.config as any).googleDriveAccountName = finalDisplayName;
+    if (calculatedExpiresAt) database.config.googleDriveTokenExpiresAt = calculatedExpiresAt;
+  }, { immediateCloudSync: true });
 
-  // Guardar en archivo independiente google_drive_credentials.json
-  const existingCreds = loadGoogleDriveCredentials();
-  saveGoogleDriveCredentials({
-    accessToken: cleanToken,
-    refreshToken: cleanRefreshToken || existingCreds?.refreshToken,
+  await saveGoogleDriveCredentialsAsync({
+    accessToken: finalAccessToken,
+    refreshToken: finalRefreshToken,
     expiresAt: calculatedExpiresAt,
-    email: email || db.config?.googleDriveAccountEmail || '',
-    displayName: displayName || (db.config as any)?.googleDriveAccountName || '',
+    email: finalEmail,
+    displayName: finalDisplayName,
     updatedAt: new Date().toISOString(),
   });
 
-  // Sincronizar y organizar fotos en segundo plano
-  setTimeout(() => {
-    reconcileAndOrganizeGoogleDrivePhotosServer(cleanToken).then(() => {
-      syncPendingPhotosToServerDrive(cleanToken).catch(() => {});
-    }).catch(() => {});
-  }, 200);
+  if (finalAccessToken) {
+    lastValidatedDriveToken = finalAccessToken;
+    lastValidatedDriveTokenAt = Date.now();
+    // Sincronizar y organizar fotos en segundo plano
+    setTimeout(() => {
+      reconcileAndOrganizeGoogleDrivePhotosServer(finalAccessToken).then(() => {
+        syncPendingPhotosToServerDrive(finalAccessToken).catch(() => {});
+      }).catch(() => {});
+    }, 200);
+  }
 
   res.json({
     success: true,
-    hasRefreshToken: Boolean(cleanRefreshToken || existingCreds?.refreshToken),
+    hasRefreshToken: Boolean(finalRefreshToken),
     expiresAt: calculatedExpiresAt,
-    message: 'Token de Google Drive guardado de forma permanente en el servidor. Conexión activa, renovación automática y sincronización habilitada.',
+    message: finalRefreshToken
+      ? 'Credenciales de Google Drive guardadas de forma permanente en la nube con renovación automática 24/7.'
+      : 'Token temporal (1 hora) guardado en el servidor. Configure la Clave Secreta OAuth para conexión permanente.',
   });
 });
 
@@ -5914,11 +6014,12 @@ app.post('/api/admin/google-drive/disconnect', async (req, res) => {
       database.config.googleDriveAccountEmail = '';
       (database.config as any).googleDriveAccountName = '';
       database.config.googleDriveTokenExpiresAt = 0;
-    });
+    }, { immediateCloudSync: true });
     res.json({
       success: true,
       disconnected: true,
       hasToken: false,
+      hasRefreshToken: false,
       message: 'Cuenta de Google Drive desconectada correctamente.',
     });
   } catch (err: any) {
@@ -5934,6 +6035,7 @@ app.post('/api/admin/google-drive/refresh-token', async (req, res) => {
       success: true,
       accessToken: result.accessToken,
       expiresIn: result.expiresIn,
+      hasRefreshToken: true,
       message: 'Token de acceso renovado exitosamente con Refresh Token.',
     });
   } else {
@@ -5951,13 +6053,20 @@ app.post('/api/admin/google-drive/oauth2/code-exchange', async (req, res) => {
   }
 
   const clientId = getOAuthClientId();
-  const clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET || (loadDatabase().config as any)?.googleOAuthClientSecret || '';
+  const clientSecret = getOAuthClientSecret();
+
+  if (!clientSecret) {
+    return res.status(400).json({
+      success: false,
+      error: 'Falta configurar la Clave Secreta de Cliente (Client Secret) de Google Cloud Console para obtener el Refresh Token permanente.',
+    });
+  }
 
   try {
     const params = new URLSearchParams();
     params.append('code', code.trim());
     params.append('client_id', clientId);
-    if (clientSecret) params.append('client_secret', clientSecret);
+    params.append('client_secret', clientSecret);
     params.append('redirect_uri', redirectUri || 'postmessage');
     params.append('grant_type', 'authorization_code');
 
@@ -5974,33 +6083,65 @@ app.post('/api/admin/google-drive/oauth2/code-exchange', async (req, res) => {
     }
 
     const accessToken = data.access_token;
-    const refreshToken = data.refresh_token;
-    const expiresIn = data.expires_in || 3600;
+    let existingCreds = loadGoogleDriveCredentials();
+    if (!existingCreds?.refreshToken && !data.refresh_token) {
+      try {
+        const cloudCreds = await loadDriveCredentialsFromCloud();
+        if (cloudCreds) existingCreds = { ...(existingCreds || { accessToken: '' }), ...cloudCreds };
+      } catch {}
+    }
+
+    const finalRefreshToken = (typeof data.refresh_token === 'string' && data.refresh_token.trim().length > 5)
+      ? data.refresh_token.trim()
+      : (existingCreds?.refreshToken || loadDatabase().config?.googleDriveRefreshToken || undefined);
+    const expiresIn = Number(data.expires_in) || 3600;
     const expiresAt = Date.now() + expiresIn * 1000;
+
+    // Obtener correo y nombre de la cuenta de Google recién vinculada
+    let userEmail = existingCreds?.email || (loadDatabase().config as any)?.googleDriveAccountEmail || '';
+    let userDisplayName = existingCreds?.displayName || (loadDatabase().config as any)?.googleDriveAccountName || '';
+    try {
+      const uRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (uRes.ok) {
+        const uJson = (await uRes.json()) as any;
+        if (uJson.email) userEmail = uJson.email;
+        if (uJson.name) userDisplayName = uJson.name;
+      }
+    } catch {}
 
     await mutateDatabase(async (database) => {
       if (!database.config) database.config = {} as any;
       database.config.googleDriveAccessToken = accessToken;
-      if (refreshToken) database.config.googleDriveRefreshToken = refreshToken;
+      if (finalRefreshToken) database.config.googleDriveRefreshToken = finalRefreshToken;
       database.config.googleDriveTokenExpiresAt = expiresAt;
-    });
+      if (userEmail) database.config.googleDriveAccountEmail = userEmail;
+      if (userDisplayName) (database.config as any).googleDriveAccountName = userDisplayName;
+    }, { immediateCloudSync: true });
 
-    const existingCreds = loadGoogleDriveCredentials();
-    saveGoogleDriveCredentials({
+    await saveGoogleDriveCredentialsAsync({
       accessToken,
-      refreshToken: refreshToken || existingCreds?.refreshToken,
+      refreshToken: finalRefreshToken,
       expiresAt,
-      email: existingCreds?.email || (loadDatabase().config as any)?.googleDriveAccountEmail,
-      displayName: existingCreds?.displayName || (loadDatabase().config as any)?.googleDriveAccountName,
+      email: userEmail,
+      displayName: userDisplayName,
       updatedAt: new Date().toISOString(),
     });
+
+    lastValidatedDriveToken = accessToken;
+    lastValidatedDriveTokenAt = Date.now();
 
     res.json({
       success: true,
       accessToken,
-      refreshToken: refreshToken || existingCreds?.refreshToken || null,
+      hasRefreshToken: Boolean(finalRefreshToken),
+      email: userEmail || null,
+      displayName: userDisplayName || null,
       expiresIn,
-      message: 'Autorización OAuth2 completada exitosamente. Refresh token obtenido y enlazado.',
+      message: finalRefreshToken
+        ? 'Autorización OAuth2 Offline completada. Refresh Token permanente guardado en la nube.'
+        : 'Autorización completada. Si no se recibió Refresh Token, revoca el acceso previo en myaccount.google.com/permissions y vuelve a vincular.',
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -10583,17 +10724,25 @@ app.post('/api/admin/config/google-drive', requireAdmin, async (req, res) => {
 // Guardar credenciales de Google OAuth (Client ID y Client Secret)
 app.post('/api/admin/config/oauth-credentials', requireAdmin, async (req, res) => {
   try {
-    const { googleOAuthClientId, googleOAuthClientSecret } = req.body;
+    const { googleOAuthClientId, googleOAuthClientSecret, clearClientSecret } = req.body || {};
     await mutateDatabase((db) => {
       if (!db.config) db.config = {} as any;
-      db.config.googleOAuthClientId = (googleOAuthClientId || '').trim();
-      db.config.googleOAuthClientSecret = (googleOAuthClientSecret || '').trim();
+      if (typeof googleOAuthClientId === 'string') {
+        db.config.googleOAuthClientId = googleOAuthClientId.trim();
+      }
+      if (clearClientSecret === true) {
+        db.config.googleOAuthClientSecret = '';
+      } else if (typeof googleOAuthClientSecret === 'string' && googleOAuthClientSecret.trim().length > 0) {
+        db.config.googleOAuthClientSecret = googleOAuthClientSecret.trim();
+      }
     }, { immediateCloudSync: true, throwOnCloudError: true });
 
     res.json({
       success: true,
       cloudPersisted: true,
-      message: '✓ Credenciales de Google OAuth guardadas y aplicadas de forma segura en PostgreSQL.',
+      activeClientId: getOAuthClientId(),
+      hasClientSecret: Boolean(getOAuthClientSecret()),
+      message: '✓ Credenciales de Google OAuth guardadas de forma segura en el servidor y la nube.',
     });
   } catch (err: any) {
     res.status(500).json({ success: false, message: 'Error guardando credenciales: ' + err.message });
@@ -10640,9 +10789,11 @@ app.post('/api/admin/google-drive-sync', async (req, res) => {
   }
 });
 
-// Obtener estado de copias de seguridad de Google Drive (10 minutos con retención de 1 semana)
-app.get('/api/admin/google-drive/status', (req, res) => {
+// Obtener estado de copias de seguridad y conexión de Google Drive (10 minutos con retención de 1 semana)
+app.get('/api/admin/google-drive/status', async (req, res) => {
   try {
+    const activeToken = await getOrRefreshDriveTokenServer();
+    const creds = loadGoogleDriveCredentials();
     const db = loadDatabase();
     if (!db.config) db.config = { ...DEFAULT_CONFIG };
     let backups = Array.isArray(db.config.googleDriveBackups) ? db.config.googleDriveBackups : [];
@@ -10658,9 +10809,21 @@ app.get('/api/admin/google-drive/status', (req, res) => {
 
     const carpetaDriveId = db.config?.carpetaDriveId || null;
     const carpetaDriveUrl = carpetaDriveId ? `https://drive.google.com/drive/folders/${carpetaDriveId}` : null;
+    const hasRefreshToken = Boolean((creds?.refreshToken || db.config?.googleDriveRefreshToken || '').trim());
+    const hasToken = Boolean(activeToken);
+    const hasClientSecret = Boolean(getOAuthClientSecret());
 
     res.json({
       success: true,
+      connected: hasToken || hasRefreshToken,
+      hasToken,
+      hasRefreshToken,
+      hasClientSecret,
+      connectionMode: hasRefreshToken ? 'permanent_offline' : (hasToken ? 'temporary_1h' : 'disconnected'),
+      email: (hasToken || hasRefreshToken) ? (creds?.email || db.config.googleDriveAccountEmail || null) : null,
+      displayName: (hasToken || hasRefreshToken) ? (creds?.displayName || (db.config as any)?.googleDriveAccountName || null) : null,
+      expiresAt: hasToken ? (creds?.expiresAt || db.config.googleDriveTokenExpiresAt || null) : null,
+      activeClientId: getOAuthClientId(),
       ultimoBackupDrive: db.config.ultimoBackupDrive || (backups.length > 0 ? backups[0].timestamp : null),
       proximoBackupDrive: db.config.proximoBackupDrive || null,
       backups,
@@ -13276,8 +13439,8 @@ async function startServer() {
       try {
         await autoLinkLocalPhotosOnStartup();
         const driveCreds = await loadDriveCredentialsFromCloud();
-        if (driveCreds && driveCreds.accessToken) {
-          saveGoogleDriveCredentials(driveCreds);
+        if (driveCreds && (driveCreds.accessToken || driveCreds.refreshToken)) {
+          writeGoogleDriveCredentialsLocal(driveCreds);
         }
         const driveRegistry = await loadDriveRegistryFromCloud();
         if (driveRegistry && Object.keys(driveRegistry).length > 0) {

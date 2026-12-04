@@ -11,6 +11,7 @@ import {
   connectGoogleOAuth2Offline,
   saveManualRefreshToken,
   hasStoredRefreshToken,
+  hasServerRefreshToken,
   isAccessTokenExpired,
   getTimeUntilExpiration
 } from '../lib/googleAuth';
@@ -51,7 +52,9 @@ export interface AutoBackupState {
 export function useAutoBackupGoogleDrive() {
   const [user, setUser] = useState<User | null>(getCachedUser());
   const [accessToken, setAccessToken] = useState<string | null>(null);
-  const [hasRefreshTokenState, setHasRefreshTokenState] = useState<boolean>(hasStoredRefreshToken());
+  const [hasRefreshTokenState, setHasRefreshTokenState] = useState<boolean>(
+    hasServerRefreshToken() || hasStoredRefreshToken()
+  );
   const getExpirationText = (): string => {
     try {
       const exp = getTimeUntilExpiration();
@@ -156,7 +159,15 @@ export function useAutoBackupGoogleDrive() {
     const handleTokenRefreshed = (e: any) => {
       if (e.detail?.accessToken) {
         setAccessToken(e.detail.accessToken);
-        setHasRefreshTokenState(hasStoredRefreshToken());
+        setHasRefreshTokenState(
+          Boolean(e.detail?.hasRefreshToken ?? (hasServerRefreshToken() || hasStoredRefreshToken()))
+        );
+        if (e.detail?.email) {
+          setUser({
+            email: e.detail.email,
+            displayName: e.detail.displayName || 'Administrador',
+          });
+        }
         setTiempoHastaExpiracion(getExpirationText());
         setError(null);
       }
@@ -167,7 +178,9 @@ export function useAutoBackupGoogleDrive() {
 
     const timer = setInterval(() => {
       setTiempoHastaExpiracion(getExpirationText());
-      setHasRefreshTokenState(hasStoredRefreshToken());
+      if (hasServerRefreshToken() || hasStoredRefreshToken()) {
+        setHasRefreshTokenState(true);
+      }
     }, 15000);
 
     return () => {
@@ -353,6 +366,7 @@ export function useAutoBackupGoogleDrive() {
       await logoutGoogle();
       setUser(null);
       setAccessToken(null);
+      setHasRefreshTokenState(false);
       setProximoBackupTimestamp(null);
       setTiempoRestanteStr('--:--:--');
     } catch (err) {
@@ -415,7 +429,7 @@ export function useAutoBackupGoogleDrive() {
       const newToken = await refreshGoogleAccessToken();
       if (newToken) {
         setAccessToken(newToken);
-        setHasRefreshTokenState(hasStoredRefreshToken());
+        setHasRefreshTokenState(true);
         setTiempoHastaExpiracion(getExpirationText());
         return newToken;
       } else {
@@ -437,8 +451,12 @@ export function useAutoBackupGoogleDrive() {
       const res = await connectGoogleOAuth2Offline();
       if (res.success && res.accessToken) {
         setAccessToken(res.accessToken);
-        setHasRefreshTokenState(true);
+        setHasRefreshTokenState(Boolean(res.hasRefreshToken));
+        if (res.email) {
+          setUser({ email: res.email, displayName: res.displayName || 'Administrador' });
+        }
         setTiempoHastaExpiracion(getExpirationText());
+        await fetchServerBackupStatus();
         return res;
       } else {
         setError(res.error || 'No se pudo completar la conexión offline');

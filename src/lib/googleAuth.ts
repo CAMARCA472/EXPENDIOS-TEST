@@ -48,13 +48,31 @@ async function resolveClientId(): Promise<string> {
 // In-memory token cache with active session support
 let cachedAccessToken: string | null = null;
 let cachedUser: GoogleUser | null = null;
+let serverHasRefreshToken = false;
 let isSigningIn = false;
 let activeRefreshPromise: Promise<string | null> | null = null;
+
+export const hasServerRefreshToken = (): boolean => serverHasRefreshToken;
 
 const SESSION_TOKEN_KEY = 'camarca_gdrive_access_token';
 const SESSION_TIMESTAMP_KEY = 'camarca_gdrive_token_ts';
 const SESSION_EMAIL_KEY = 'camarca_gdrive_email';
 const SESSION_NAME_KEY = 'camarca_gdrive_name';
+
+function formatGisPopupError(err: any): string {
+  const raw = String(err?.message || err?.type || err || '').toLowerCase();
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  if (raw.includes('popup_closed') || raw.includes('closed')) {
+    return `La ventana de Google se cerró antes de completar la autorización. Si apareció "Error 400: origin_mismatch", registra "${origin}" en Google Cloud Console → Orígenes autorizados de JavaScript.`;
+  }
+  if (raw.includes('popup_failed_to_open')) {
+    return 'El navegador bloqueó la ventana emergente de Google. Permite las ventanas emergentes para este sitio e intenta de nuevo.';
+  }
+  if (raw.includes('origin_mismatch') || raw.includes('redirect_uri_mismatch')) {
+    return `Error 400 (origin_mismatch): Registra el origen "${origin}" en Google Cloud Console → Credenciales → ID de cliente OAuth 2.0 → Orígenes autorizados de JavaScript.`;
+  }
+  return err?.message || err?.type || 'No se pudo completar la autorización con Google.';
+}
 
 function getStoredSessionToken(): string | null {
   try {
@@ -67,7 +85,13 @@ function getStoredSessionToken(): string | null {
   return null;
 }
 
-function saveSessionToken(token: string | null, email?: string, displayName?: string, expiresInSeconds: number = 3600) {
+function saveSessionToken(
+  token: string | null,
+  email?: string,
+  displayName?: string,
+  expiresInSeconds: number = 3600,
+  syncToServer: boolean = true
+) {
   try {
     if (typeof window === 'undefined') return;
     if (token && token.trim().length > 10) {
@@ -87,17 +111,19 @@ function saveSessionToken(token: string | null, email?: string, displayName?: st
         window.sessionStorage.setItem(SESSION_NAME_KEY, displayName);
       }
 
-      // Persistir al servidor backend (el Refresh Token se gestiona exclusivamente en PostgreSQL en el backend)
-      fetch('/api/admin/google-drive/set-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          accessToken: cleanToken,
-          expiresIn: expiresInSeconds,
-          email: email || (typeof window !== 'undefined' ? window.localStorage.getItem(SESSION_EMAIL_KEY) || '' : ''),
-          displayName: displayName || (typeof window !== 'undefined' ? window.localStorage.getItem(SESSION_NAME_KEY) || '' : ''),
-        }),
-      }).catch(() => {});
+      if (syncToServer) {
+        // Persistir al servidor backend (el Refresh Token se gestiona exclusivamente en el servidor y bóveda cloud S3)
+        fetch('/api/admin/google-drive/set-token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            accessToken: cleanToken,
+            expiresIn: expiresInSeconds,
+            email: email || (typeof window !== 'undefined' ? window.localStorage.getItem(SESSION_EMAIL_KEY) || '' : ''),
+            displayName: displayName || (typeof window !== 'undefined' ? window.localStorage.getItem(SESSION_NAME_KEY) || '' : ''),
+          }),
+        }).catch(() => {});
+      }
     } else {
       window.localStorage.removeItem(SESSION_TOKEN_KEY);
       window.localStorage.removeItem(SESSION_TIMESTAMP_KEY);
@@ -109,7 +135,7 @@ function saveSessionToken(token: string | null, email?: string, displayName?: st
 
 /**
  * Renueva automáticamente el Access Token utilizando el Refresh Token
- * persistido de forma segura en PostgreSQL en el servidor.
+ * persistido de forma segura en el servidor y la bóveda cloud (S3).
  */
 export const refreshGoogleAccessToken = async (): Promise<string | null> => {
   if (activeRefreshPromise) {
@@ -127,24 +153,26 @@ export const refreshGoogleAccessToken = async (): Promise<string | null> => {
       const data = await res.json();
       if (res.ok && data.success && data.accessToken) {
         const newAccessToken = data.accessToken;
-        const expiresIn = data.expiresIn || 3600;
+        const expiresIn = Number(data.expiresIn) || 3600;
 
         cachedAccessToken = newAccessToken;
+        serverHasRefreshToken = true;
         saveTokenExpiration(expiresIn);
-        saveSessionToken(newAccessToken, undefined, undefined, expiresIn);
+        // El servidor ya persistió el token renovado; no necesitamos re-invocar /set-token
+        saveSessionToken(newAccessToken, undefined, undefined, expiresIn, false);
 
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
             new CustomEvent('googleDriveTokenRefreshed', {
-              detail: { accessToken: newAccessToken, expiresIn },
+              detail: { accessToken: newAccessToken, expiresIn, hasRefreshToken: true },
             })
           );
         }
 
-        console.log(`[GoogleAuth] ✓ Token de acceso renovado exitosamente desde PostgreSQL. Vigencia: ${expiresIn}s`);
+        console.log(`[GoogleAuth] ✓ Token de acceso renovado automáticamente desde el servidor. Vigencia: ${expiresIn}s`);
         return newAccessToken;
       } else {
-        console.warn('[GoogleAuth] Fallo en la renovación automática de token:', data.error);
+        console.warn('[GoogleAuth] Renovación automática no disponible:', data.error);
         return null;
       }
     } catch (err: any) {
@@ -162,7 +190,7 @@ export const refreshGoogleAccessToken = async (): Promise<string | null> => {
 if (typeof window !== 'undefined') {
   setInterval(async () => {
     try {
-      if (hasStoredRefreshToken() && isAccessTokenExpired(300)) {
+      if ((serverHasRefreshToken || hasStoredRefreshToken()) && isAccessTokenExpired(300)) {
         await refreshGoogleAccessToken();
       }
     } catch {}
@@ -179,9 +207,32 @@ export const initAuth = (
 
   const defaultUser: GoogleUser = { email, displayName };
 
-  // Intentar refrescar o recuperar token sin desconectar
+  // Intentar recuperar o renovar token desde el servidor (que auto-renueva con el Refresh Token en S3)
   const tryRecoverToken = async () => {
-    // 1. Probar renovación con Refresh Token backend/PostgreSQL
+    // 1. Consultar estado y token activo del servidor (el servidor renueva automáticamente si hay Refresh Token)
+    try {
+      const res = await fetch('/api/admin/google-drive/token', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        serverHasRefreshToken = Boolean(data.hasRefreshToken);
+        if (data.success && data.accessToken && data.hasToken) {
+          cachedAccessToken = data.accessToken;
+          const u: GoogleUser = {
+            email: data.email || email,
+            displayName: data.displayName || displayName,
+          };
+          cachedUser = u;
+          const remainingSec = data.expiresAt
+            ? Math.max(60, Math.floor((Number(data.expiresAt) - Date.now()) / 1000))
+            : 3600;
+          saveSessionToken(data.accessToken, u.email || '', u.displayName || '', remainingSec, false);
+          if (onAuthSuccess) onAuthSuccess(u, data.accessToken);
+          return;
+        }
+      }
+    } catch {}
+
+    // 2. Probar renovación explícita con Refresh Token en el servidor
     try {
       const refreshedToken = await refreshGoogleAccessToken();
       if (refreshedToken) {
@@ -192,25 +243,8 @@ export const initAuth = (
       }
     } catch {}
 
-    // 2. Probar consultar token activo del servidor
-    try {
-      const res = await fetch('/api/admin/google-drive/token', { cache: 'no-store' });
-      const data = await res.json();
-      if (data.success && data.accessToken && data.hasToken) {
-        cachedAccessToken = data.accessToken;
-        const u: GoogleUser = {
-          email: data.email || email,
-          displayName: data.displayName || displayName,
-        };
-        cachedUser = u;
-        saveSessionToken(data.accessToken, u.email || '', u.displayName || '');
-        if (onAuthSuccess) onAuthSuccess(u, data.accessToken);
-        return;
-      }
-    } catch {}
-
-    // Si aún no hay token nuevo pero tenemos token almacenado, preservarlo
-    if (storedToken) {
+    // 3. Si aún tenemos token local vigente, preservarlo
+    if (storedToken && !isAccessTokenExpired(0)) {
       cachedAccessToken = storedToken;
       cachedUser = defaultUser;
       if (onAuthSuccess) onAuthSuccess(defaultUser, storedToken);
@@ -220,10 +254,19 @@ export const initAuth = (
     if (onAuthFailure) onAuthFailure();
   };
 
-  if (storedToken && !isAccessTokenExpired(0)) {
+  if (storedToken && !isAccessTokenExpired(60)) {
     cachedAccessToken = storedToken;
     cachedUser = defaultUser;
     if (onAuthSuccess) onAuthSuccess(defaultUser, storedToken);
+    // Sincronizar bandera serverHasRefreshToken en segundo plano
+    fetch('/api/admin/google-drive/token', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.success) {
+          serverHasRefreshToken = Boolean(data.hasRefreshToken);
+        }
+      })
+      .catch(() => {});
   } else {
     tryRecoverToken();
   }
@@ -234,13 +277,20 @@ export const initAuth = (
 
 /**
  * Inicio de sesión con Google usando Google Identity Services (GIS)
- * Prefiere el flujo de código offline para obtener y persistir el Refresh Token en PostgreSQL
+ * Prefiere el flujo de código offline para obtener y persistir el Refresh Token permanente en el servidor.
  */
-export const googleSignIn = async (): Promise<{ user: GoogleUser; accessToken: string } | null> => {
-  try {
-    const offlineRes = await connectGoogleOAuth2Offline();
-    if (offlineRes.success && offlineRes.accessToken) {
-      let userInfo: GoogleUser = { email: 'admin@camarca.com', displayName: 'Administrador CAMARCA' };
+export const googleSignIn = async (): Promise<{
+  user: GoogleUser;
+  accessToken: string;
+  hasRefreshToken?: boolean;
+} | null> => {
+  const offlineRes = await connectGoogleOAuth2Offline();
+  if (offlineRes.success && offlineRes.accessToken) {
+    let userInfo: GoogleUser = {
+      email: offlineRes.email || cachedUser?.email || 'admin@camarca.com',
+      displayName: offlineRes.displayName || cachedUser?.displayName || 'Administrador CAMARCA',
+    };
+    if (!offlineRes.email) {
       try {
         const uRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
           headers: { Authorization: `Bearer ${offlineRes.accessToken}` },
@@ -255,136 +305,122 @@ export const googleSignIn = async (): Promise<{ user: GoogleUser; accessToken: s
           };
         }
       } catch {}
-
-      cachedUser = userInfo;
-      cachedAccessToken = offlineRes.accessToken;
-      return { user: userInfo, accessToken: offlineRes.accessToken };
     }
-  } catch (offlineErr) {
-    console.warn('[GoogleAuth] Fallo en flujo offline, intentando fallback token client:', offlineErr);
+
+    cachedUser = userInfo;
+    cachedAccessToken = offlineRes.accessToken;
+    return {
+      user: userInfo,
+      accessToken: offlineRes.accessToken,
+      hasRefreshToken: offlineRes.hasRefreshToken,
+    };
   }
 
-  return new Promise((resolve, reject) => {
-    try {
-      isSigningIn = true;
-      const googleObj = typeof window !== 'undefined' ? (window as any).google : null;
-
-      if (!googleObj?.accounts?.oauth2) {
-        // Fallback: Si no está cargado GIS, verificar si el servidor ya tiene token
-        fetch('/api/admin/google-drive/token', { cache: 'no-store' })
-          .then((res) => res.json())
-          .then((data) => {
-            if (data.success && data.accessToken && data.hasToken) {
-              const u: GoogleUser = { email: data.email || 'admin@camarca.com', displayName: data.displayName || 'Administrador' };
-              cachedAccessToken = data.accessToken;
-              cachedUser = u;
-              resolve({ user: u, accessToken: data.accessToken });
-            } else {
-              reject(new Error('Google Identity Services no está disponible en este momento.'));
-            }
-          })
-          .catch((err) => reject(err));
-        return;
-      }
-
-      resolveClientId().then((activeClientId) => {
-        const client = googleObj.accounts.oauth2.initTokenClient({
-          client_id: activeClientId,
-          scope: SCOPES.join(' '),
-          prompt: 'consent',
-          callback: async (response: any) => {
-            if (response.error) {
-              reject(new Error(response.error_description || response.error));
-              return;
-            }
-
-            if (response.access_token) {
-              const token = response.access_token;
-              cachedAccessToken = token;
-              const expiresIn = Number(response.expires_in) || 3600;
-
-              let userInfo: GoogleUser = { email: 'admin@camarca.com', displayName: 'Administrador CAMARCA' };
-              try {
-                const uRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-                  headers: { Authorization: `Bearer ${token}` },
-                });
-                if (uRes.ok) {
-                  const uJson = await uRes.json();
-                  userInfo = {
-                    email: uJson.email,
-                    displayName: uJson.name,
-                    photoURL: uJson.picture,
-                    uid: uJson.sub,
-                  };
-                }
-              } catch {}
-
-              cachedUser = userInfo;
-              saveSessionToken(token, userInfo.email || '', userInfo.displayName || '', expiresIn);
-
-              resolve({ user: userInfo, accessToken: token });
-            } else {
-              reject(new Error('No se recibió token de acceso de Google.'));
-            }
-          },
-        });
-
-        client.requestAccessToken();
-      }).catch((e) => reject(e));
-    } catch (err) {
-      reject(err);
-    } finally {
-      isSigningIn = false;
-    }
-  });
+  throw new Error(offlineRes.error || 'No se pudo completar la vinculación con Google Drive.');
 };
 
 /**
  * Flujo de autorización OAuth2 Offline con Google Identity Services (GIS)
- * Permite obtener el Refresh Token permanente mediante intercambio de código
+ * Permite obtener el Refresh Token permanente mediante intercambio de código en el servidor.
  */
 export const connectGoogleOAuth2Offline = async (): Promise<{
   success: boolean;
   accessToken?: string;
   hasRefreshToken: boolean;
+  email?: string | null;
+  displayName?: string | null;
+  connectionMode?: 'permanent_offline' | 'temporary_1h';
   error?: string;
 }> => {
+  if (isSigningIn) {
+    return {
+      success: false,
+      hasRefreshToken: serverHasRefreshToken,
+      error: 'Ya hay una ventana de autorización de Google abierta.',
+    };
+  }
+
+  isSigningIn = true;
+
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (payload: {
+      success: boolean;
+      accessToken?: string;
+      hasRefreshToken: boolean;
+      email?: string | null;
+      displayName?: string | null;
+      connectionMode?: 'permanent_offline' | 'temporary_1h';
+      error?: string;
+    }) => {
+      if (settled) return;
+      settled = true;
+      isSigningIn = false;
+      resolve(payload);
+    };
+
     try {
       const googleObj = typeof window !== 'undefined' ? (window as any).google : null;
       if (!googleObj?.accounts?.oauth2) {
-        googleSignIn()
-          .then((res) => {
-            if (res) {
-              resolve({
+        fetch('/api/admin/google-drive/token', { cache: 'no-store' })
+          .then((res) => res.json())
+          .then((data) => {
+            if (data.success && data.accessToken && data.hasToken) {
+              serverHasRefreshToken = Boolean(data.hasRefreshToken);
+              cachedAccessToken = data.accessToken;
+              cachedUser = {
+                email: data.email || 'admin@camarca.com',
+                displayName: data.displayName || 'Administrador',
+              };
+              finish({
                 success: true,
-                accessToken: res.accessToken,
-                hasRefreshToken: hasStoredRefreshToken(),
+                accessToken: data.accessToken,
+                hasRefreshToken: Boolean(data.hasRefreshToken),
+                email: data.email || null,
+                displayName: data.displayName || null,
+                connectionMode: data.hasRefreshToken ? 'permanent_offline' : 'temporary_1h',
               });
             } else {
-              resolve({ success: false, hasRefreshToken: false, error: 'No se completó el inicio de sesión' });
+              finish({
+                success: false,
+                hasRefreshToken: false,
+                error: 'Google Identity Services aún no ha cargado. Recarga la página e intenta de nuevo.',
+              });
             }
           })
-          .catch((err) => resolve({ success: false, hasRefreshToken: false, error: err.message }));
+          .catch((err) => finish({ success: false, hasRefreshToken: false, error: err.message }));
         return;
       }
 
-      fetch('/api/admin/google-drive/token')
+      fetch('/api/admin/google-drive/token', { cache: 'no-store' })
         .then((res) => res.json())
         .then((data) => {
-          const activeClientId = (data?.googleOAuthClientId && data.googleOAuthClientId.trim()) || GOOGLE_CLIENT_ID;
-          const hasClientSecret = Boolean(data?.googleOAuthClientSecret && data.googleOAuthClientSecret.trim());
+          const activeClientId =
+            (data?.activeClientId && String(data.activeClientId).trim()) ||
+            (data?.googleOAuthClientId && String(data.googleOAuthClientId).trim()) ||
+            GOOGLE_CLIENT_ID;
+          const hasClientSecret = Boolean(data?.hasClientSecret);
 
-          if (!hasClientSecret && activeClientId === GOOGLE_CLIENT_ID) {
-            console.log('[GoogleAuth] Fallback: No se detectó googleOAuthClientSecret propio. Usando initTokenClient de Google.');
-            // Fallback a initTokenClient para obtener el access token directamente en el cliente
+          if (!hasClientSecret) {
+            console.log('[GoogleAuth] Sin Client Secret en el servidor: usando initTokenClient (sesión temporal de 1h).');
             const client = googleObj.accounts.oauth2.initTokenClient({
               client_id: activeClientId,
               scope: SCOPES.join(' '),
               prompt: 'consent',
+              error_callback: (err: any) => {
+                finish({
+                  success: false,
+                  hasRefreshToken: false,
+                  error: formatGisPopupError(err),
+                });
+              },
               callback: async (response: any) => {
                 if (response.error) {
-                  resolve({ success: false, hasRefreshToken: false, error: response.error_description || response.error });
+                  finish({
+                    success: false,
+                    hasRefreshToken: false,
+                    error: formatGisPopupError(response.error_description || response.error),
+                  });
                   return;
                 }
 
@@ -410,15 +446,22 @@ export const connectGoogleOAuth2Offline = async (): Promise<{
                   } catch {}
 
                   cachedUser = userInfo;
-                  saveSessionToken(token, userInfo.email || '', userInfo.displayName || '', expiresIn);
+                  saveSessionToken(token, userInfo.email || '', userInfo.displayName || '', expiresIn, true);
 
-                  resolve({
+                  finish({
                     success: true,
                     accessToken: token,
                     hasRefreshToken: false,
+                    email: userInfo.email || null,
+                    displayName: userInfo.displayName || null,
+                    connectionMode: 'temporary_1h',
                   });
                 } else {
-                  resolve({ success: false, hasRefreshToken: false, error: 'No se recibió token de acceso de Google.' });
+                  finish({
+                    success: false,
+                    hasRefreshToken: false,
+                    error: 'No se recibió token de acceso de Google.',
+                  });
                 }
               },
             });
@@ -427,7 +470,7 @@ export const connectGoogleOAuth2Offline = async (): Promise<{
             return;
           }
 
-          // Si hay un client secret configurado o un Client ID propio, procedemos con el flujo offline seguro
+          // Con Client Secret configurado en el servidor, usamos flujo OAuth2 Offline para obtener Refresh Token permanente
           const client = googleObj.accounts.oauth2.initCodeClient({
             client_id: activeClientId,
             scope: SCOPES.join(' '),
@@ -435,9 +478,20 @@ export const connectGoogleOAuth2Offline = async (): Promise<{
             select_account: true,
             access_type: 'offline',
             prompt: 'consent',
+            error_callback: (err: any) => {
+              finish({
+                success: false,
+                hasRefreshToken: false,
+                error: formatGisPopupError(err),
+              });
+            },
             callback: async (response: any) => {
               if (response.error) {
-                resolve({ success: false, hasRefreshToken: false, error: response.error });
+                finish({
+                  success: false,
+                  hasRefreshToken: false,
+                  error: formatGisPopupError(response.error),
+                });
                 return;
               }
 
@@ -455,47 +509,70 @@ export const connectGoogleOAuth2Offline = async (): Promise<{
                   const exchangeData = await exchangeRes.json();
                   if (exchangeRes.ok && exchangeData.success && exchangeData.accessToken) {
                     cachedAccessToken = exchangeData.accessToken;
-                    const expiresIn = exchangeData.expiresIn || 3600;
+                    const expiresIn = Number(exchangeData.expiresIn) || 3600;
+                    const hasRefresh = Boolean(exchangeData.hasRefreshToken);
+                    serverHasRefreshToken = hasRefresh;
 
-                    // El Refresh Token queda protegido en PostgreSQL, nunca en el navegador
+                    const userEmail = exchangeData.email || undefined;
+                    const userDisplayName = exchangeData.displayName || undefined;
+                    if (userEmail || userDisplayName) {
+                      cachedUser = {
+                        email: userEmail || cachedUser?.email || 'admin@camarca.com',
+                        displayName: userDisplayName || cachedUser?.displayName || 'Administrador CAMARCA',
+                      };
+                    }
+
+                    // El Refresh Token queda protegido en el servidor y la bóveda cloud (S3), nunca en el navegador
                     clearEncryptedRefreshToken();
-
-                    saveSessionToken(exchangeData.accessToken, undefined, undefined, expiresIn);
+                    saveSessionToken(exchangeData.accessToken, userEmail, userDisplayName, expiresIn, false);
 
                     if (typeof window !== 'undefined') {
                       window.dispatchEvent(
                         new CustomEvent('googleDriveTokenRefreshed', {
-                          detail: { accessToken: exchangeData.accessToken, expiresIn },
+                          detail: {
+                            accessToken: exchangeData.accessToken,
+                            expiresIn,
+                            hasRefreshToken: hasRefresh,
+                            email: userEmail || null,
+                            displayName: userDisplayName || null,
+                          },
                         })
                       );
                     }
 
-                    resolve({
+                    finish({
                       success: true,
                       accessToken: exchangeData.accessToken,
-                      hasRefreshToken: Boolean(exchangeData.hasRefreshToken),
+                      hasRefreshToken: hasRefresh,
+                      email: userEmail || null,
+                      displayName: userDisplayName || null,
+                      connectionMode: hasRefresh ? 'permanent_offline' : 'temporary_1h',
                     });
                   } else {
-                    resolve({
+                    finish({
                       success: false,
                       hasRefreshToken: false,
                       error: exchangeData.error || 'Fallo en el intercambio de código OAuth2',
                     });
                   }
                 } catch (err: any) {
-                  resolve({ success: false, hasRefreshToken: false, error: err.message });
+                  finish({ success: false, hasRefreshToken: false, error: err.message });
                 }
               } else {
-                resolve({ success: false, hasRefreshToken: false, error: 'No se recibió código de autorización de Google.' });
+                finish({
+                  success: false,
+                  hasRefreshToken: false,
+                  error: 'No se recibió código de autorización de Google.',
+                });
               }
             },
           });
 
           client.requestCode();
         })
-        .catch((e) => resolve({ success: false, hasRefreshToken: false, error: e.message }));
+        .catch((e) => finish({ success: false, hasRefreshToken: false, error: e.message }));
     } catch (err: any) {
-      resolve({ success: false, hasRefreshToken: false, error: err.message });
+      finish({ success: false, hasRefreshToken: false, error: err.message });
     }
   });
 };
@@ -504,7 +581,6 @@ export const saveManualRefreshToken = async (rawToken: string): Promise<boolean>
   if (!rawToken || rawToken.trim().length < 5) return false;
   try {
     const cleanToken = rawToken.trim();
-    // Guardar Refresh Token exclusivamente en PostgreSQL en el backend
     const res = await fetch('/api/admin/google-drive/set-token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -512,11 +588,14 @@ export const saveManualRefreshToken = async (rawToken: string): Promise<boolean>
     });
     if (res.ok) {
       const newAccessToken = await refreshGoogleAccessToken();
-      return Boolean(newAccessToken);
+      if (newAccessToken) {
+        serverHasRefreshToken = true;
+        return true;
+      }
     }
     return false;
   } catch (err) {
-    console.error('Error guardando refresh token manual en PostgreSQL:', err);
+    console.error('Error guardando refresh token manual en el servidor:', err);
     return false;
   }
 };
@@ -526,24 +605,30 @@ export const getAccessToken = async (forceRefresh: boolean = false): Promise<str
     return cachedAccessToken;
   }
 
-  // Renovar a través del servidor backend con el Refresh Token de PostgreSQL
-  const refreshed = await refreshGoogleAccessToken();
-  if (refreshed && !isAccessTokenExpired(0)) {
-    return refreshed;
-  }
-
-  // Fallback a consultar token activo desde servidor
+  // 1. Consultar token activo o auto-renovado en el servidor
   try {
     const res = await fetch('/api/admin/google-drive/token', { cache: 'no-store' });
-    const data = await res.json();
-    if (data.success && data.accessToken && data.hasToken) {
-      cachedAccessToken = data.accessToken;
-      saveSessionToken(data.accessToken, data.email, data.displayName);
-      return data.accessToken;
+    if (res.ok) {
+      const data = await res.json();
+      serverHasRefreshToken = Boolean(data.hasRefreshToken);
+      if (data.success && data.accessToken && data.hasToken) {
+        cachedAccessToken = data.accessToken;
+        const remainingSec = data.expiresAt
+          ? Math.max(60, Math.floor((Number(data.expiresAt) - Date.now()) / 1000))
+          : 3600;
+        saveSessionToken(data.accessToken, data.email, data.displayName, remainingSec, false);
+        return data.accessToken;
+      }
     }
   } catch {}
 
-  return cachedAccessToken;
+  // 2. Fallback: intentar renovación directa en el servidor si hay Refresh Token
+  const refreshed = await refreshGoogleAccessToken();
+  if (refreshed) {
+    return refreshed;
+  }
+
+  return !isAccessTokenExpired(0) ? cachedAccessToken : null;
 };
 
 export const setCachedAccessToken = (token: string | null) => {
@@ -558,6 +643,7 @@ export const getCachedUser = (): GoogleUser | null => {
 export const clearSessionToken = () => {
   cachedAccessToken = null;
   cachedUser = null;
+  serverHasRefreshToken = false;
   try {
     if (typeof window !== 'undefined') {
       window.localStorage.removeItem(SESSION_TOKEN_KEY);
@@ -579,7 +665,7 @@ export const logoutGoogle = async () => {
     await fetch('/api/admin/google-drive/set-token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accessToken: 'cleared' }),
+      body: JSON.stringify({ accessToken: 'cleared', disconnect: true }),
     });
   } catch {}
 };

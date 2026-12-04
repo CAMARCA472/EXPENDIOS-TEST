@@ -12,6 +12,8 @@ import {
   Layers,
   Lock,
   Trash2,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { getAccessToken, connectGoogleOAuth2Offline } from '../lib/googleAuth';
 import {
@@ -32,7 +34,11 @@ export const GoogleDriveAutoBackupCard: React.FC = () => {
   const [showCredentialsConfig, setShowCredentialsConfig] = useState(false);
   const [customClientId, setCustomClientId] = useState('');
   const [customClientSecret, setCustomClientSecret] = useState('');
+  const [hasClientSecret, setHasClientSecret] = useState(false);
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
   const [savingCredentials, setSavingCredentials] = useState(false);
+
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
 
   const [accountInfo, setAccountInfo] = useState<{
     connected: boolean;
@@ -74,12 +80,10 @@ export const GoogleDriveAutoBackupCard: React.FC = () => {
           displayName: tokenData.displayName || null,
         });
 
-        if (tokenData.googleOAuthClientId) {
-          setCustomClientId(tokenData.googleOAuthClientId);
+        if (tokenData.activeClientId || tokenData.googleOAuthClientId) {
+          setCustomClientId(tokenData.activeClientId || tokenData.googleOAuthClientId);
         }
-        if (tokenData.googleOAuthClientSecret) {
-          setCustomClientSecret(tokenData.googleOAuthClientSecret);
-        }
+        setHasClientSecret(Boolean(tokenData.hasClientSecret));
       }
 
       if (statusRes && statusRes.ok) {
@@ -96,6 +100,15 @@ export const GoogleDriveAutoBackupCard: React.FC = () => {
     }
   };
 
+  const handleCopyOrigin = async () => {
+    if (!currentOrigin) return;
+    try {
+      await navigator.clipboard.writeText(currentOrigin);
+      setCopiedOrigin(true);
+      setTimeout(() => setCopiedOrigin(false), 2000);
+    } catch {}
+  };
+
   const handleSaveOAuthCredentials = async () => {
     setSavingCredentials(true);
     setFeedback({ type: 'info', msg: 'Guardando credenciales de Google OAuth...' });
@@ -104,15 +117,17 @@ export const GoogleDriveAutoBackupCard: React.FC = () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          googleOAuthClientId: customClientId,
-          googleOAuthClientSecret: customClientSecret,
+          googleOAuthClientId: customClientId.trim(),
+          googleOAuthClientSecret: customClientSecret.trim() || undefined,
         }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
+        setCustomClientSecret('');
+        setHasClientSecret(Boolean(data.hasClientSecret));
         setFeedback({
           type: 'success',
-          msg: '✓ Credenciales Google OAuth guardadas y aplicadas de forma segura en PostgreSQL con éxito.',
+          msg: '✓ Credenciales Google OAuth guardadas de forma segura en el servidor. Ahora haz clic en "Vincular Google Drive" para activar la conexión permanente 24/7.',
         });
         await fetchStatus();
       } else {
@@ -135,12 +150,23 @@ export const GoogleDriveAutoBackupCard: React.FC = () => {
     try {
       const res = await connectGoogleOAuth2Offline();
       if (res.success && res.accessToken) {
-        setFeedback({
-          type: 'success',
-          msg: '¡Conexión permanente establecida con éxito! El Refresh Token quedó persistido de forma segura en PostgreSQL.',
-        });
+        setFeedback(
+          res.hasRefreshToken
+            ? {
+                type: 'success',
+                msg: '¡Conexión permanente 24/7 establecida con éxito! El Refresh Token quedó guardado de forma segura en la nube.',
+              }
+            : {
+                type: 'info',
+                msg: 'Conectado en sesión temporal (1 hora). Para que NO se desconecte al día siguiente, ingresa la Clave Secreta (Client Secret) arriba y vuelve a vincular.',
+              }
+        );
+        if (!res.hasRefreshToken) {
+          setShowCredentialsConfig(true);
+        }
         await fetchStatus();
       } else {
+        setShowCredentialsConfig(true);
         throw new Error(res.error || 'No se completó la vinculación con Google Drive');
       }
     } catch (err: any) {
@@ -239,10 +265,15 @@ export const GoogleDriveAutoBackupCard: React.FC = () => {
         </div>
 
         <div className="flex items-center space-x-1.5 text-xs font-semibold">
-          {accountInfo.connected ? (
+          {accountInfo.hasRefreshToken ? (
             <span className="inline-flex items-center space-x-1 px-2.5 py-1 bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 rounded-full">
               <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>Conectado Permanente</span>
+              <span>Conectado Permanente (24/7)</span>
+            </span>
+          ) : accountInfo.connected ? (
+            <span className="inline-flex items-center space-x-1 px-2.5 py-1 bg-amber-500/10 text-amber-300 border border-amber-500/30 rounded-full">
+              <AlertCircle className="w-3.5 h-3.5" />
+              <span>Sesión Temporal (1h)</span>
             </span>
           ) : (
             <span className="inline-flex items-center space-x-1 px-2.5 py-1 bg-amber-500/10 text-amber-400 border border-amber-500/30 rounded-full">
@@ -323,12 +354,38 @@ export const GoogleDriveAutoBackupCard: React.FC = () => {
 
         {showCredentialsConfig && (
           <div className="space-y-3 pt-2.5 border-t border-slate-800/80 text-xs">
-            <p className="text-[11px] text-slate-400 leading-normal">
-              Para habilitar la vinculación automática y renovación en segundo plano sin errores, configure el{' '}
-              <strong>ID de Cliente</strong> y la <strong>Clave Secreta (Client Secret)</strong> de la aplicación{' '}
-              OAuth de tipo "Web Application" creada en su Google Cloud Console. El URI de redirección debe ser{' '}
-              <code>postmessage</code> o la URL actual.
-            </p>
+            <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3 space-y-2">
+              <div className="text-[11px] font-semibold text-slate-200">
+                Origen exacto para Google Cloud Console (evita Error 400: origin_mismatch)
+              </div>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-sky-300 font-mono truncate">
+                  {currentOrigin || 'https://expendios-camarca.onrender.com'}
+                </code>
+                <button
+                  type="button"
+                  onClick={handleCopyOrigin}
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center space-x-1 cursor-pointer shrink-0"
+                >
+                  {copiedOrigin ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Copiado</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copiar Origen</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-normal">
+                Registra esta URL en <strong>Orígenes autorizados de JavaScript</strong> de tu cliente OAuth 2.0 en
+                Google Cloud Console y cambia la Pantalla de Consentimiento a estado <strong>En producción</strong>{' '}
+                para que el Refresh Token no expire a los 7 días.
+              </p>
+            </div>
 
             <div className="space-y-2.5">
               <div>
@@ -345,14 +402,25 @@ export const GoogleDriveAutoBackupCard: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-[11px] text-slate-400 font-semibold mb-1">
-                  Clave Secreta de Cliente (Client Secret)
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[11px] text-slate-400 font-semibold">
+                    Clave Secreta de Cliente (Client Secret)
+                  </label>
+                  {hasClientSecret && (
+                    <span className="text-[10px] text-emerald-400 font-semibold">
+                      ✓ Configurada en servidor
+                    </span>
+                  )}
+                </div>
                 <input
                   type="password"
                   value={customClientSecret}
                   onChange={(e) => setCustomClientSecret(e.target.value)}
-                  placeholder="Clave secreta de Google Cloud Console..."
+                  placeholder={
+                    hasClientSecret
+                      ? '•••••••••• (Guardada — déjalo vacío para conservarla)'
+                      : 'Clave secreta de Google Cloud Console...'
+                  }
                   className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-blue-500"
                 />
               </div>

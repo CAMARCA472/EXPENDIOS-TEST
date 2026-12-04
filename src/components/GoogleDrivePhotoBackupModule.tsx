@@ -9,19 +9,17 @@ import {
   AlertCircle,
   ExternalLink,
   KeyRound,
+  Settings,
+  Copy,
+  Check,
+  ShieldCheck,
 } from 'lucide-react';
 import { ExpendioData } from '../types';
 import {
   syncAllPhotosToGoogleDrive,
   restorePhotosFromGoogleDrive,
 } from '../lib/googleDriveService';
-import { getAccessToken, googleSignIn } from '../lib/googleAuth';
-
-const getValidGoogleDriveToken = () => getAccessToken();
-const requestGoogleDriveToken = async (): Promise<string | null> => {
-  const res = await googleSignIn();
-  return res?.accessToken || getAccessToken();
-};
+import { getAccessToken, connectGoogleOAuth2Offline } from '../lib/googleAuth';
 
 interface GoogleDrivePhotoBackupModuleProps {
   expendios: ExpendioData[];
@@ -55,17 +53,24 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
   } | null>(null);
 
   const [backedUpCount, setBackedUpCount] = useState<number>(0);
-  const [driveConfiguredOnServer, setDriveConfiguredOnServer] = useState<boolean>(false);
   const [hasClientToken, setHasClientToken] = useState<boolean>(false);
+  const [hasRefreshToken, setHasRefreshToken] = useState<boolean>(false);
+  const [hasClientSecret, setHasClientSecret] = useState<boolean>(false);
+  const [connectedEmail, setConnectedEmail] = useState<string | null>(null);
+  const [activeClientId, setActiveClientId] = useState<string>('');
+  const [showOAuthSetup, setShowOAuthSetup] = useState<boolean>(false);
+  const [customClientId, setCustomClientId] = useState<string>('');
+  const [customClientSecret, setCustomClientSecret] = useState<string>('');
+  const [savingCredentials, setSavingCredentials] = useState<boolean>(false);
+  const [copiedOrigin, setCopiedOrigin] = useState<boolean>(false);
   const [driveRootFolderUrl, setDriveRootFolderUrl] = useState<string>(
     'https://drive.google.com/drive/u/0/search?q=Fotos%20Expendios%204-72%20-%20CAMARCA%20SAS'
   );
 
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+
   const fetchDriveStatus = useCallback(async () => {
     try {
-      const token = getValidGoogleDriveToken();
-      setHasClientToken(Boolean(token));
-
       const [regRes, statusRes, locRes] = await Promise.all([
         fetch(`/api/photos/google-drive-registry?_t=${Date.now()}`, { cache: 'no-store' })
           .then((r) => r.json())
@@ -87,9 +92,22 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
         }
         setBackedUpCount(uniqueKeys.size);
       }
-      if (statusRes) {
-        setDriveConfiguredOnServer(Boolean(statusRes.connected || statusRes.hasRefreshToken));
+
+      if (statusRes?.success) {
+        const connected = Boolean(statusRes.connected || statusRes.hasToken || statusRes.hasRefreshToken);
+        setHasClientToken(connected);
+        setHasRefreshToken(Boolean(statusRes.hasRefreshToken));
+        setHasClientSecret(Boolean(statusRes.hasClientSecret));
+        setConnectedEmail(statusRes.email || null);
+        if (statusRes.activeClientId) {
+          setActiveClientId(statusRes.activeClientId);
+          setCustomClientId((prev) => prev || statusRes.activeClientId);
+        }
+      } else {
+        const token = await getAccessToken();
+        setHasClientToken(Boolean(token));
       }
+
       if (locRes?.globalLinks?.googleDriveFolderUrl) {
         setDriveRootFolderUrl(locRes.globalLinks.googleDriveFolderUrl);
       }
@@ -102,25 +120,91 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
     fetchDriveStatus();
   }, [fetchDriveStatus]);
 
+  const handleCopyOrigin = async () => {
+    if (!currentOrigin) return;
+    try {
+      await navigator.clipboard.writeText(currentOrigin);
+      setCopiedOrigin(true);
+      setTimeout(() => setCopiedOrigin(false), 2000);
+    } catch {}
+  };
+
+  const handleSaveOAuthCredentials = async () => {
+    setSavingCredentials(true);
+    setStatusBanner(null);
+    try {
+      const res = await fetch('/api/admin/config/oauth-credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          googleOAuthClientId: customClientId.trim(),
+          googleOAuthClientSecret: customClientSecret.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setCustomClientSecret('');
+        setHasClientSecret(Boolean(data.hasClientSecret));
+        if (data.activeClientId) setActiveClientId(data.activeClientId);
+        setStatusBanner({
+          type: 'success',
+          message:
+            'Credenciales OAuth guardadas en el servidor. Ahora haz clic en "Conectar Cuenta" para generar la sesión permanente 24/7.',
+        });
+        await fetchDriveStatus();
+      } else {
+        throw new Error(data.message || 'No se pudieron guardar las credenciales');
+      }
+    } catch (err: any) {
+      setStatusBanner({
+        type: 'error',
+        message: `Error guardando credenciales OAuth: ${err?.message || 'Error inesperado'}`,
+      });
+    } finally {
+      setSavingCredentials(false);
+    }
+  };
+
   const handleConnectGoogleDrive = async () => {
     setIsConnectingOAuth(true);
     setStatusBanner(null);
     try {
-      const token = await requestGoogleDriveToken();
-      if (token) {
+      const res = await connectGoogleOAuth2Offline();
+      if (res.success && res.accessToken) {
         setHasClientToken(true);
+        setHasRefreshToken(Boolean(res.hasRefreshToken));
+        if (res.email) setConnectedEmail(res.email);
+        setStatusBanner(
+          res.hasRefreshToken
+            ? {
+                type: 'success',
+                message:
+                  'Cuenta de Google Drive vinculada de forma permanente (renovación automática 24/7 guardada en la nube).',
+              }
+            : {
+                type: 'warning',
+                message:
+                  'Cuenta conectada en modo temporal (expira en 1 hora). Para que NO se desconecte al día siguiente, ingresa la Clave Secreta (Client Secret) en "Configurar OAuth" y vuelve a conectar.',
+              }
+        );
+        if (!res.hasRefreshToken) {
+          setShowOAuthSetup(true);
+        }
+        await fetchDriveStatus();
+      } else {
+        const errMsg = res.error || 'No se completó la autorización de Google Drive.';
         setStatusBanner({
-          type: 'success',
-          message: 'Cuenta de Google Drive autorizada correctamente.',
+          type: 'error',
+          message: errMsg,
         });
+        setShowOAuthSetup(true);
       }
     } catch (err: any) {
       setStatusBanner({
-        type: 'warning',
-        message:
-          err?.message ||
-          'No se completó la autorización emergente. Se utilizará la sincronización del servidor.',
+        type: 'error',
+        message: err?.message || 'No se pudo completar la autorización con Google Drive.',
       });
+      setShowOAuthSetup(true);
     } finally {
       setIsConnectingOAuth(false);
     }
@@ -149,14 +233,20 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
         syncedCount += Number(serverSyncRes.uploaded || 0) + Number(serverSyncRes.skipped || 0);
       }
 
-      let token = await getValidGoogleDriveToken();
+      let token = await getAccessToken();
       if (!token && !serverSyncRes?.success) {
-        try {
-          setProgressText('Solicitando autorización de Google Drive...');
-          token = await requestGoogleDriveToken();
-          setHasClientToken(Boolean(token));
-        } catch {
-          // Continuar con reconciliación de servidor
+        setProgressText('Solicitando autorización de Google Drive...');
+        const authRes = await connectGoogleOAuth2Offline();
+        if (authRes.success && authRes.accessToken) {
+          token = authRes.accessToken;
+          setHasClientToken(true);
+          setHasRefreshToken(Boolean(authRes.hasRefreshToken));
+        } else {
+          setShowOAuthSetup(true);
+          throw new Error(
+            authRes.error ||
+              'No hay sesión activa de Google Drive. Registra el origen en Google Cloud Console y conecta tu cuenta.'
+          );
         }
       }
 
@@ -216,7 +306,7 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
     try {
       let restoredTotal = 0;
 
-      const token = await getValidGoogleDriveToken();
+      const token = await getAccessToken();
       if (token) {
         setProgressPercent(35);
         const restoreRes = await restorePhotosFromGoogleDrive(
@@ -282,7 +372,11 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
     }
   };
 
-  const isConnected = backedUpCount > 0 || driveConfiguredOnServer || hasClientToken;
+  const connectionLabel = hasRefreshToken
+    ? 'Permanente 24/7'
+    : hasClientToken
+    ? 'Sesión Temporal (1h)'
+    : 'Sin conectar';
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 sm:p-5 space-y-3">
@@ -297,11 +391,27 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
               Respaldo Fotográfico en Google Drive
             </h3>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400 tabular-nums">
-              <span className={isConnected ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
+              <span
+                className={
+                  hasRefreshToken
+                    ? 'text-emerald-400 font-semibold'
+                    : hasClientToken
+                    ? 'text-amber-400 font-semibold'
+                    : 'text-rose-400 font-semibold'
+                }
+              >
+                {connectionLabel}
+              </span>
+              {connectedEmail && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-slate-300">{connectedEmail}</span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span className={backedUpCount > 0 ? 'text-emerald-400 font-medium' : 'text-slate-400 font-medium'}>
                 {backedUpCount} fotografías respaldadas
               </span>
-              <span aria-hidden="true">·</span>
-              <span>Organización automática por municipio</span>
               <span aria-hidden="true">·</span>
               <span className="text-slate-500 font-mono text-[11px]">
                 &#123;Municipio&#125;_&#123;TipoFoto&#125;_&#123;DDMMAAAA&#125;.jpg
@@ -342,11 +452,37 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
             type="button"
             onClick={handleConnectGoogleDrive}
             disabled={isConnectingOAuth || isSyncingToDrive || isReloadingFromDrive}
-            className="bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-800 font-medium py-2 px-3 rounded-lg text-xs flex items-center space-x-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+            className="bg-slate-950 hover:bg-slate-800 text-slate-200 border border-slate-700 font-medium py-2 px-3 rounded-lg text-xs flex items-center space-x-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
             title="Conectar o renovar autorización de Google Drive"
           >
-            <KeyRound className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>{hasClientToken ? 'Cuenta Conectada' : 'Conectar Cuenta'}</span>
+            <KeyRound
+              className={`w-3.5 h-3.5 shrink-0 ${
+                hasRefreshToken ? 'text-emerald-400' : 'text-amber-400'
+              }`}
+            />
+            <span>
+              {isConnectingOAuth
+                ? 'Conectando...'
+                : hasRefreshToken
+                ? 'Reconectar Permanente'
+                : hasClientToken
+                ? 'Activar Permanente'
+                : 'Conectar Cuenta'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowOAuthSetup((prev) => !prev)}
+            className={`border font-medium py-2 px-3 rounded-lg text-xs flex items-center space-x-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+              showOAuthSetup
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                : 'bg-slate-950 hover:bg-slate-800 text-slate-300 border-slate-800'
+            }`}
+            title="Configurar credenciales OAuth y solucionar Error 400: origin_mismatch"
+          >
+            <Settings className="w-3.5 h-3.5 shrink-0" />
+            <span>Configurar OAuth</span>
           </button>
 
           <a
@@ -362,6 +498,111 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
           </a>
         </div>
       </div>
+
+      {/* Collapsible OAuth2 Permanent Setup & origin_mismatch Diagnostic Panel */}
+      {showOAuthSetup && (
+        <div className="bg-slate-950 border border-slate-800 rounded-lg p-4 space-y-3 text-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
+            <div className="flex items-center space-x-2 text-slate-100 font-semibold">
+              <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0" />
+              <span>Conexión Permanente 24/7 y Solución a Error 400 (origin_mismatch)</span>
+            </div>
+            <span
+              className={`text-[11px] font-semibold ${
+                hasClientSecret ? 'text-emerald-400' : 'text-amber-400'
+              }`}
+            >
+              {hasClientSecret
+                ? '✓ Clave Secreta (Client Secret) activa en servidor'
+                : 'Falta Clave Secreta (Client Secret) para renovación 24/7'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Origin diagnostic */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-semibold text-slate-300">
+                1. Registra este origen exacto en Google Cloud Console
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                En <strong>Google Cloud Console → APIs y servicios → Credenciales</strong>, abre tu ID de cliente OAuth
+                2.0 y agrégalo en <strong>Orígenes autorizados de JavaScript</strong>:
+              </p>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-sky-300 font-mono truncate">
+                  {currentOrigin || 'https://expendios-camarca.onrender.com'}
+                </code>
+                <button
+                  type="button"
+                  onClick={handleCopyOrigin}
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center space-x-1 cursor-pointer shrink-0"
+                >
+                  {copiedOrigin ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Copiado</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copiar</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <p className="text-[11px] text-amber-300/90 leading-relaxed">
+                Para evitar que Google desconecte la cuenta a los 7 días, en{' '}
+                <strong>Pantalla de consentimiento OAuth → Público</strong> cambia el estado de publicación a{' '}
+                <strong>En producción</strong>.
+              </p>
+            </div>
+
+            {/* Client ID & Secret form */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-semibold text-slate-300">
+                2. Credenciales OAuth 2.0 (para no desconectarse al día siguiente)
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">ID de Cliente (Client ID)</label>
+                <input
+                  type="text"
+                  value={customClientId}
+                  onChange={(e) => setCustomClientId(e.target.value)}
+                  placeholder={activeClientId || 'xxxx.apps.googleusercontent.com'}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Clave Secreta (Client Secret)
+                </label>
+                <input
+                  type="password"
+                  value={customClientSecret}
+                  onChange={(e) => setCustomClientSecret(e.target.value)}
+                  placeholder={
+                    hasClientSecret
+                      ? '•••••••••• (Guardada en servidor — déjalo vacío para conservarla)'
+                      : 'Pega aquí el Client Secret de Google Cloud Console...'
+                  }
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleSaveOAuthCredentials}
+                  disabled={savingCredentials}
+                  className="bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-semibold py-1.5 px-3.5 rounded-lg text-xs flex items-center space-x-1.5 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>{savingCredentials ? 'Guardando...' : 'Guardar Credenciales'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Progress Bar */}
       {(isSyncingToDrive || isReloadingFromDrive || progressPercent > 0) && (
@@ -401,7 +642,7 @@ export const GoogleDrivePhotoBackupModule: React.FC<GoogleDrivePhotoBackupModule
             ) : (
               <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
             )}
-            <span className="truncate">{statusBanner.message}</span>
+            <span className="break-words">{statusBanner.message}</span>
           </div>
           <button
             type="button"
