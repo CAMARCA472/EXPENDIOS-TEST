@@ -273,8 +273,13 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess, onClearN
           /* VIEW 2: Standard Identification Entry Form */
           <>
             <div className="text-center mb-6">
-              <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-amber-400/10 border border-amber-400/20 text-amber-400 mb-3">
-                <KeyRound className="w-7 h-7" />
+              <div className="inline-flex items-center justify-center w-24 h-24 rounded-2xl bg-white border border-amber-400/30 shadow-lg p-1.5 mb-3 overflow-hidden">
+                <img
+                  src="/assets/aistudio/Captura_de_pantalla_2025-04-25_090531_c263b134.png"
+                  alt="CAMARCA Soluciones Logísticas"
+                  className="w-full h-full object-contain"
+                  draggable={false}
+                />
               </div>
               <h2 className="text-2xl font-bold text-slate-100 tracking-tight">Acceso al Sistema</h2>
               <p className="text-xs text-slate-400 mt-1">

@@ -426,9 +426,14 @@ export const Header: React.FC<HeaderProps> = ({
     <header className={`${isLight ? 'bg-white text-slate-900 border-slate-200 shadow-sm' : 'bg-slate-900 text-white border-slate-800 shadow-md'} border-b sticky top-0 z-30 transition-colors w-full max-w-full overflow-x-clip`}>
       <div className="w-full max-w-7xl mx-auto px-2 sm:px-4 lg:px-6 h-16 flex items-center justify-between gap-1 sm:gap-2">
         {/* Brand logo & title */}
-        <div className="flex items-center space-x-1.5 sm:space-x-2.5 shrink-0">
-          <div className="bg-gradient-to-tr from-amber-500 to-amber-400 text-slate-950 p-1.5 sm:p-2 rounded-xl shadow-inner font-black text-lg sm:text-xl flex items-center justify-center h-8 w-8 sm:h-10 sm:w-10">
-            C
+        <div className="flex items-center space-x-2 sm:space-x-2.5 shrink-0">
+          <div className="bg-white p-0.5 rounded-xl shadow-sm border border-slate-200/90 flex items-center justify-center h-9 w-9 sm:h-11 sm:w-11 overflow-hidden shrink-0">
+            <img
+              src="/assets/aistudio/Captura_de_pantalla_2025-04-25_090531_c263b134.png"
+              alt="CAMARCA Soluciones Logísticas"
+              className="h-full w-full object-contain"
+              draggable={false}
+            />
           </div>
           <div>
             <div className="flex items-center space-x-1.5">

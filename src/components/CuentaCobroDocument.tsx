@@ -268,8 +268,8 @@ export const CuentaCobroDocument: React.FC<CuentaCobroDocumentProps> = ({
 
               {/* LOGO & COMPANY HEADER */}
               <div className="text-center space-y-1 mb-6">
-                <div className="flex justify-center items-center mb-3">
-                  <CamarcaLogo height={56} />
+                <div className="flex justify-center items-center mb-2.5">
+                  <CamarcaLogo height={84} />
                 </div>
 
                 <h1 className="text-base font-black tracking-widest text-slate-900 uppercase">

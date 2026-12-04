@@ -5,6 +5,7 @@ import { CuentaCobroResult, ExpendioData } from '../types';
 import { numeroALetras } from './numeroALetras';
 import { isRealPhoto } from './photoValidation';
 import { generateNoDisponibleSvg } from '../lib/noDisponibleSvg';
+import { calcularMultiploSuperior50 } from './billingMath';
 
 function extractMesAno(periodoStr: string) {
   const clean = (periodoStr || '').toUpperCase();
@@ -32,74 +33,51 @@ function formatCurrency(val?: number) {
   return `$ ${num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.')}`;
 }
 
+export const CAMARCA_LOGO_URL =
+  '/assets/aistudio/Captura_de_pantalla_2025-04-25_090531_c263b134.png';
+
 let cachedLogoDataUrl: string | null = null;
 
 export async function getCamarcaLogoDataUrl(): Promise<string> {
   if (cachedLogoDataUrl) return cachedLogoDataUrl;
   try {
-    const svgStr = `<svg viewBox="0 0 540 140" width="540" height="140" xmlns="http://www.w3.org/2000/svg">
-      <defs>
-        <linearGradient id="goldG" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="#FBBF24" />
-          <stop offset="50%" stop-color="#F59E0B" />
-          <stop offset="100%" stop-color="#D97706" />
-        </linearGradient>
-        <linearGradient id="purpleG" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="#581C87" />
-          <stop offset="60%" stop-color="#3B0764" />
-          <stop offset="100%" stop-color="#1E1B4B" />
-        </linearGradient>
-      </defs>
-      <!-- Isometric Cube Emblem -->
-      <g transform="translate(10, 8) scale(0.78)">
-        <path d="M 15 45 L 100 92 L 100 155 L 15 108 Z" fill="url(#goldG)" stroke="#B45309" stroke-width="2" stroke-linejoin="round" />
-        <path d="M 15 45 L 100 92 L 185 45 L 100 8 Z" fill="url(#purpleG)" stroke="#3B0764" stroke-width="2" stroke-linejoin="round" />
-        <path d="M 100 92 L 185 45 L 185 108 L 100 155 Z" fill="#1E293B" stroke="#0F172A" stroke-width="2" stroke-linejoin="round" />
-        <path d="M 52 76 A 36 36 0 1 1 144 86" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
-        <polygon points="136,62 160,78 136,94" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="1" stroke-linejoin="round" />
-        <circle cx="98" cy="84" r="5" fill="#FBBF24" />
-        <line x1="98" y1="84" x2="98" y2="58" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" />
-        <line x1="98" y1="84" x2="122" y2="102" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" />
-      </g>
-      <!-- Brand Name Typography -->
-      <text x="175" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="50" font-weight="900">
-        <tspan fill="#0F172A">CAMAR</tspan><tspan fill="#F59E0B">CA</tspan>
-      </text>
-      <text x="445" y="46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="800" fill="#64748B">
-        S.A.S
-      </text>
-      <!-- Subtitle & Badge -->
-      <text x="176" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-weight="800" font-size="15" fill="#475569" letter-spacing="3.2">
-        OPERADOR POSTAL &amp; LOGÍSTICA
-      </text>
-      <rect x="472" y="89" width="46" height="20" rx="4" fill="#FEF3C7" stroke="#FDE68A" stroke-width="1.5" />
-      <text x="495" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-weight="800" font-size="13" fill="#D97706" text-anchor="middle">
-        4-72
-      </text>
-    </svg>`;
+    const response = await fetch(CAMARCA_LOGO_URL, { cache: 'force-cache' });
+    if (response.ok) {
+      const blob = await response.blob();
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => resolve('');
+        reader.readAsDataURL(blob);
+      });
+      if (dataUrl) {
+        cachedLogoDataUrl = dataUrl;
+        return cachedLogoDataUrl;
+      }
+    }
 
+    // Fallback via Image + Canvas preserving native aspect ratio
     const img = new Image();
-    const svgBlob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
-    const url = URL.createObjectURL(svgBlob);
-
-    await new Promise((resolve) => {
+    img.crossOrigin = 'anonymous';
+    const loaded = await new Promise<boolean>((resolve) => {
       img.onload = () => resolve(true);
       img.onerror = () => resolve(false);
-      img.src = url;
+      img.src = CAMARCA_LOGO_URL;
     });
 
-    const canvas = document.createElement('canvas');
-    canvas.width = 1080;
-    canvas.height = 280;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.drawImage(img, 0, 0, 1080, 280);
-      cachedLogoDataUrl = canvas.toDataURL('image/png');
+    if (loaded && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(img, 0, 0);
+        cachedLogoDataUrl = canvas.toDataURL('image/png');
+      }
     }
-    URL.revokeObjectURL(url);
     return cachedLogoDataUrl || '';
   } catch (e) {
-    console.warn('Could not pre-render SVG logo:', e);
+    console.warn('No se pudo cargar el logo oficial de CAMARCA:', e);
     return '';
   }
 }
@@ -173,8 +151,13 @@ export function drawCuentaCobroPageVector(
   const variableGestion = item.valorVariable ?? 0;
   const isGrossUp = !!item.grossUpAplicado;
   const pRet = item.porcentajeRetencion || 1;
-  const retef1 = isGrossUp ? 0 : (item.retef1 ?? item.retencionValor ?? Math.round((cargoBasico + subsidioInternet + variableGestion) * (pRet / 100)));
-  const neto = isGrossUp ? (cargoBasico + subsidioInternet + variableGestion) : (item.valorNeto ?? (cargoBasico + subsidioInternet + variableGestion - retef1));
+  const subtotalBruto = cargoBasico + subsidioInternet + variableGestion;
+  const retefExacto = isGrossUp ? 0 : Math.round(subtotalBruto * (pRet / 100) * 100) / 100;
+  const retef1 = isGrossUp ? 0 : (item.retef1 ?? item.retencionValor ?? Math.round(retefExacto));
+  const neto =
+    item.valorNeto !== undefined && item.valorNeto !== null
+      ? item.valorNeto
+      : calcularMultiploSuperior50(subtotalBruto - (isGrossUp ? 0 : (item.retef1 ?? item.retencionValor ?? retefExacto)));
 
   const pageNum = item.numeroConsecutivo || (index + 1);
   const totalPages = item.totalPaginas || total;
@@ -191,11 +174,11 @@ export function drawCuentaCobroPageVector(
   pdf.setLineWidth(0.5);
   pdf.line(marginX, 16.5, pageWidth - marginX, 16.5);
 
-  // 2. LOGO & CORPORATE HEADER (NO OVERLAPPING TEXT, CLEAN PROPORTIONS)
-  const logoW = 66;
-  const logoH = 17.1;
+  // 2. LOGO & CORPORATE HEADER (EXACT ASPECT RATIO 221x215 = 1.0279)
+  const logoH = 20.5;
+  const logoW = Number((logoH * (221 / 215)).toFixed(2));
   const logoX = (pageWidth - logoW) / 2;
-  const logoY = 19;
+  const logoY = 17.5;
 
   if (logoDataUrl) {
     try {
@@ -211,24 +194,24 @@ export function drawCuentaCobroPageVector(
     pdf.text('CAMARCA S.A.S.', pageWidth / 2, 27, { align: 'center' });
     pdf.setFontSize(7.5);
     pdf.setTextColor(217, 119, 6);
-    pdf.text('OPERADOR POSTAL & LOGÍSTICA SPU 4-72', pageWidth / 2, 33, { align: 'center' });
+    pdf.text('SOLUCIONES LOGÍSTICAS', pageWidth / 2, 33, { align: 'center' });
   }
 
   // Header Titles below Logo
-  pdf.setFontSize(13);
+  pdf.setFontSize(12.5);
   pdf.setFont('helvetica', 'bold');
   pdf.setTextColor(15, 23, 42);
-  pdf.text('CUENTA DE COBRO', pageWidth / 2, 40.5, { align: 'center' });
+  pdf.text('CUENTA DE COBRO', pageWidth / 2, 42.2, { align: 'center' });
 
   pdf.setFontSize(9.5);
   pdf.setFont('helvetica', 'bold');
   pdf.setTextColor(30, 41, 59);
-  pdf.text('CAMARCA SAS', pageWidth / 2, 45, { align: 'center' });
+  pdf.text('CAMARCA SAS', pageWidth / 2, 46.2, { align: 'center' });
 
   pdf.setFontSize(8.5);
   pdf.setFont('helvetica', 'normal');
   pdf.setTextColor(71, 85, 105);
-  pdf.text('NIT 900.504.241-7', pageWidth / 2, 49, { align: 'center' });
+  pdf.text('NIT 900.504.241-7', pageWidth / 2, 49.8, { align: 'center' });
 
   // 3. DEBE A CARD (MATCHING MODAL LAYOUT & TYPOGRAPHY)
   pdf.setFillColor(248, 250, 252);
@@ -739,6 +722,22 @@ async function renderExpendioPageOnPDF(pdf: jsPDF, exp: ExpendioData, isFirst: b
     10,
     14.5
   );
+
+  // Official CAMARCA logo on top-right of photographic report banner
+  try {
+    const logoDataUrl = await getCamarcaLogoDataUrl();
+    if (logoDataUrl) {
+      const boxH = 14;
+      const boxW = 14.4;
+      const boxX = pageWidth - boxW - 8;
+      const boxY = 2;
+      pdf.setFillColor(255, 255, 255);
+      pdf.roundedRect(boxX - 0.8, boxY - 0.4, boxW + 1.6, boxH + 0.8, 1.5, 1.5, 'F');
+      pdf.addImage(logoDataUrl, 'PNG', boxX, boxY, boxW, boxH);
+    }
+  } catch {
+    // ignore logo render errors
+  }
 
   // Metadata Info Card (Clean compact box)
   const metaY = 21.5;

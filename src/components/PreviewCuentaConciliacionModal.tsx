@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CuentaCobroResult, ExpendioData } from '../types';
 import { formatPesos } from '../utils/formatters';
 import { calcularMultiploSuperior50 } from '../utils/billingMath';
+import { CamarcaLogo } from './CamarcaLogo';
 import {
   FileCheck2,
   CheckCircle2,
@@ -256,12 +257,15 @@ export const PreviewCuentaConciliacionModal: React.FC<PreviewCuentaConciliacionM
 
               {/* Document Header */}
               <div className="border-b-2 border-slate-900 pb-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-xl font-black uppercase tracking-tight text-slate-950">
-                    CAMARCA S.A.S.
-                  </h2>
-                  <p className="text-xs font-semibold text-slate-700">NIT: 900504241-7</p>
-                  <p className="text-[11px] text-slate-500">Operador Logístico Regional • Convenio 4-72</p>
+                <div className="flex items-center space-x-3">
+                  <CamarcaLogo height={58} />
+                  <div>
+                    <h2 className="text-xl font-black uppercase tracking-tight text-slate-950">
+                      CAMARCA S.A.S.
+                    </h2>
+                    <p className="text-xs font-semibold text-slate-700">NIT: 900504241-7</p>
+                    <p className="text-[11px] text-slate-500">Soluciones Logísticas • Convenio 4-72</p>
+                  </div>
                 </div>
                 <div className="text-left sm:text-right">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">
