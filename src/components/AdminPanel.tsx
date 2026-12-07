@@ -658,6 +658,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
     fetchStorageSummary();
   }, []);
 
+  // Synchronize local historial & relacionPagosData state and notify RelacionPagosPanel immediately
+  const refreshHistorialAndRelacionPagos = async () => {
+    try {
+      const [resHist, resPagos] = await Promise.all([
+        fetch(`/api/admin/historial?_t=${Date.now()}`, { cache: 'no-store' }),
+        fetch(`/api/admin/relacion-pagos?_t=${Date.now()}`, { cache: 'no-store' }),
+      ]);
+      if (resHist.ok) {
+        const dataHist = await resHist.json();
+        if (dataHist.success && Array.isArray(dataHist.data)) {
+          setHistorial(dataHist.data);
+        }
+      }
+      if (resPagos.ok) {
+        const dataPagos = await resPagos.json();
+        if (dataPagos.success && Array.isArray(dataPagos.data)) {
+          setRelacionPagosData(dataPagos.data);
+        }
+      }
+    } catch (err) {
+      console.error('Error sincronizando historial y relación de pagos:', err);
+    } finally {
+      window.dispatchEvent(new CustomEvent('camarca_relacion_pagos_updated'));
+    }
+  };
+
   // Modal opener for Generation or Excel Upload
   const handleOpenCargarGenerarModal = (mode: 'auto' | 'excel') => {
     if (mode === 'excel' && !fileExcel) {
@@ -700,10 +726,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
 
         const data = await res.json();
         if (data.success) {
-          // Always refresh history
-          const resHist = await fetch('/api/admin/historial', {  });
-          const dataHist = await resHist.json();
-          if (dataHist.success) setHistorial(dataHist.data);
+          // Always refresh history & relacionPagosData
+          await refreshHistorialAndRelacionPagos();
 
           if (config.habilitarComoPeriodoDescarga) {
             await handleActivarPeriodoDescarga(config.periodo, true);
@@ -776,10 +800,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
         }
 
         if (data.success) {
-          // Refresh history
-          const resHist = await fetch('/api/admin/historial', {  });
-          const dataHist = await resHist.json();
-          if (dataHist.success) setHistorial(dataHist.data);
+          // Refresh history & relacionPagosData
+          await refreshHistorialAndRelacionPagos();
 
           if (config.habilitarComoPeriodoDescarga) {
             await handleActivarPeriodoDescarga(config.periodo, true);
@@ -864,10 +886,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
           if (dataExp.success) setExpendios(dataExp.data);
         }
 
-        // Refresh history
-        const resHist = await fetch('/api/admin/historial', {  });
-        const dataHist = await resHist.json();
-        if (dataHist.success) setHistorial(dataHist.data);
+        // Refresh history & relacionPagosData
+        await refreshHistorialAndRelacionPagos();
 
         if (discrepanciasModal.config.habilitarComoPeriodoDescarga) {
           await handleActivarPeriodoDescarga(discrepanciasModal.config.periodo, true);
@@ -939,9 +959,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
           if (dataExp.success) setExpendios(dataExp.data);
         }
 
-        const resHist = await fetch('/api/admin/historial', {});
-        const dataHist = await resHist.json();
-        if (dataHist.success) setHistorial(dataHist.data);
+        await refreshHistorialAndRelacionPagos();
 
         if (config.habilitarComoPeriodoDescarga) {
           await handleActivarPeriodoDescarga(config.periodo, true);
@@ -1002,10 +1020,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
       });
       const data = await res.json();
       if (data.success) {
-        // Refresh history
-        const resHist = await fetch('/api/admin/historial', {  });
-        const dataHist = await resHist.json();
-        if (dataHist.success) setHistorial(dataHist.data);
+        // Refresh history & relacionPagosData
+        await refreshHistorialAndRelacionPagos();
 
         // Clear staging as requested: "se borren del modulo de cuentas masivas para cargar otras cuentas"
         setCuentasGeneradas([]);
@@ -1274,9 +1290,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
         isOpen: true,
         tipo: 'historial',
         titulo: 'Vaciar Todo el Historial de Cuentas',
-        mensajeAdvertencia: '¿Estás seguro de que deseas ELIMINAR COMPLETAMENTE todo el historial de cuentas de cobro generadas y archivadas?',
-        detallesExtra: `Se eliminarán ${historial.length} cuentas de cobro del historial.`,
-        textoBoton: 'Confirmar y Vaciar Historial',
+        mensajeAdvertencia: '¿Estás seguro de que deseas ELIMINAR COMPLETAMENTE todo el historial de cuentas de cobro generadas y archivadas junto con la Relación de Pagos?',
+        detallesExtra: `Se eliminarán ${historial.length} cuentas de cobro del historial y se sincronizará/limpiará la Relación de Pagos (${relacionPagosData.length} registros).`,
+        textoBoton: 'Confirmar y Vaciar Todo',
       });
       return;
     }
@@ -1328,9 +1344,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
         });
         const data = await res.json();
         if (data.success) {
-          setSyncStatusMsg(data.message || '✓ Todo el historial ha sido vaciado.');
+          setSyncStatusMsg(data.message || '✓ Todo el historial y la Relación de Pagos han sido vaciados.');
           setHistorial([]);
+          setRelacionPagosData([]);
           setSelectedHistorialIds([]);
+          window.dispatchEvent(new CustomEvent('camarca_relacion_pagos_updated'));
           fetchData();
           setBorradoModalConfig(null);
           setTimeout(() => setSyncStatusMsg(''), 7000);
@@ -1349,6 +1367,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
   const handleExecuteDelete = async () => {
     if (!deleteConfirmModal) return;
     setProcesandoEliminacion(true);
+    let deleteResultMsg = '';
     try {
       if (deleteConfirmModal.type === 'batch-generated') {
         const itemsToDelete = cuentasGeneradas.filter((c, idx) =>
@@ -1361,11 +1380,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
 
         const ids = itemsToDelete.map((i) => i.id).filter((id): id is string => Boolean(id));
         if (ids.length > 0) {
-          await fetch('/api/admin/historial/delete-batch', {
+          const res = await fetch('/api/admin/historial/delete-batch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', },
             body: JSON.stringify({ ids }),
           });
+          const data = await res.json();
+          if (data?.message) deleteResultMsg = data.message;
         }
       } else if (deleteConfirmModal.type === 'all-generated') {
         const ids = cuentasGeneradas.map((c) => c.id).filter((id): id is string => Boolean(id));
@@ -1373,11 +1394,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
         setSelectedCuentasKeys([]);
 
         if (ids.length > 0) {
-          await fetch('/api/admin/historial/delete-batch', {
+          const res = await fetch('/api/admin/historial/delete-batch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', },
             body: JSON.stringify({ ids }),
           });
+          const data = await res.json();
+          if (data?.message) deleteResultMsg = data.message;
         }
       } else if (deleteConfirmModal.type === 'single-generated') {
         if (deleteConfirmModal.cuentaKey) {
@@ -1389,13 +1412,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
           );
         }
         if (deleteConfirmModal.id) {
-          await fetch(`/api/admin/historial/${encodeURIComponent(deleteConfirmModal.id)}`, { method: 'DELETE' });
+          const res = await fetch(`/api/admin/historial/${encodeURIComponent(deleteConfirmModal.id)}`, { method: 'DELETE' });
+          const data = await res.json();
+          if (data?.message) deleteResultMsg = data.message;
         }
       } else if (deleteConfirmModal.type === 'single' && deleteConfirmModal.id) {
         const res = await fetch(`/api/admin/historial/${deleteConfirmModal.id}`, { method: 'DELETE' });
         const data = await res.json();
         if (data.success) {
           setSelectedHistorialIds((prev) => prev.filter((i) => i !== deleteConfirmModal.id));
+          if (data.message) deleteResultMsg = data.message;
         }
       } else if (deleteConfirmModal.type === 'batch') {
         const res = await fetch('/api/admin/historial/delete-batch', {
@@ -1406,14 +1432,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
         const data = await res.json();
         if (data.success) {
           setSelectedHistorialIds([]);
+          if (data.message) deleteResultMsg = data.message;
         }
       }
 
-      // Re-fetch updated historial
-      const resHist = await fetch('/api/admin/historial', {  });
-      const dataHist = await resHist.json();
-      if (dataHist.success) {
-        setHistorial(dataHist.data);
+      // Re-fetch updated historial & relacionPagosData and notify RelacionPagosPanel
+      await refreshHistorialAndRelacionPagos();
+
+      if (deleteResultMsg) {
+        setSyncStatusMsg(`✓ ${deleteResultMsg}`);
+        setTimeout(() => setSyncStatusMsg(''), 7000);
       }
     } catch (err) {
       console.error('Error al eliminar:', err);
@@ -1589,9 +1617,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
         });
         const data = await res.json();
         if (data.success) {
-          const resHist = await fetch('/api/admin/historial', {  });
-          const dataHist = await resHist.json();
-          if (dataHist.success) setHistorial(dataHist.data);
+          await refreshHistorialAndRelacionPagos();
         }
       }
 
@@ -5292,6 +5318,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
                   ¿Estás seguro de que deseas <strong className="text-red-400 font-bold">ELIMINAR TODAS</strong> las ({deleteConfirmModal.count}) cuentas de cobro?
                 </p>
               )}
+              <p className="text-[11px] text-amber-300/90 border-t border-slate-800 pt-2">
+                Esta eliminación también se sincronizará automáticamente con la <strong>Relación de Pagos</strong> para evitar registros duplicados o huérfanos.
+              </p>
             </div>
 
             <div className="flex items-center justify-end space-x-3 pt-2 border-t border-slate-800">

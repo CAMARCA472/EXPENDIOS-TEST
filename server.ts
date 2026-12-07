@@ -1360,25 +1360,259 @@ function formatCuentaBancaria(
   };
 }
 
-function extractMesAno(periodoStr: string) {
-  const clean = (periodoStr || '').toUpperCase();
-  let mes = 'ENERO';
-  let ano = '2026';
-  const meses = [
-    'ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO',
-    'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'
-  ];
-  for (const m of meses) {
-    if (clean.includes(m)) {
+const MESES_CANONICOS = [
+  'ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO',
+  'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE',
+];
+
+function normalizeMunicipioKey(val?: any): string {
+  return String(val || '')
+    .trim()
+    .toUpperCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function cleanNumericId(val?: any): string {
+  return String(val || '').replace(/[^0-9]/g, '');
+}
+
+function extractMesAnoStrict(periodoStr?: any, fallbackMes?: any, fallbackAnio?: any): {
+  mes: string;
+  ano: string;
+  hasMes: boolean;
+} {
+  const combined = `${String(fallbackMes || '')} ${String(periodoStr || '')}`
+    .toUpperCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  let mes = '';
+  let hasMes = false;
+  for (const m of MESES_CANONICOS) {
+    if (combined.includes(m)) {
       mes = m;
+      hasMes = true;
       break;
     }
   }
-  const matchAno = clean.match(/20\d\d/);
-  if (matchAno) {
-    ano = matchAno[0];
-  }
+
+  const anioSource = `${String(fallbackAnio || '')} ${String(periodoStr || '')}`;
+  const matchAno = anioSource.match(/20\d\d/);
+  const ano = matchAno ? matchAno[0] : '2026';
+
+  return { mes: mes || 'ENERO', ano, hasMes };
+}
+
+function extractMesAno(periodoStr: string) {
+  const { mes, ano } = extractMesAnoStrict(periodoStr);
   return { mes, ano };
+}
+
+function extractHistorialMesAnio(h: any): { mes: string; ano: string; hasMes: boolean } {
+  const fromFields = extractMesAnoStrict(
+    `${h?.periodo || ''} ${h?.cuentaData?.periodo || ''}`,
+    h?.mes || '',
+    h?.anio || ''
+  );
+  return fromFields;
+}
+
+function extractRelacionPagoMesAnio(p: any): { mes: string; ano: string; hasMes: boolean } {
+  return extractMesAnoStrict(
+    `${p?.periodo || ''} ${p?.concepto || ''}`,
+    p?.mes || '',
+    p?.anio || ''
+  );
+}
+
+function isAccountingHistorialItem(h: any): boolean {
+  const tipo = String(h?.tipo || '').trim();
+  return (
+    tipo !== 'Actualización' &&
+    tipo !== 'Actualización Maestro' &&
+    tipo !== 'Cuenta de Cobro Firmada' &&
+    tipo !== 'Actualización de Perfil'
+  );
+}
+
+function deduplicateRelacionPagos(pagosList: PagoRelacionItem[]): PagoRelacionItem[] {
+  if (!Array.isArray(pagosList)) return [];
+  // Recorrer de atrás hacia adelante para conservar siempre el registro más reciente por (mes, año, municipio)
+  const seenKeys = new Set<string>();
+  const reversedResult: PagoRelacionItem[] = [];
+
+  for (let i = pagosList.length - 1; i >= 0; i--) {
+    const p = pagosList[i];
+    if (!p || typeof p !== 'object') continue;
+    const { mes, ano } = extractRelacionPagoMesAnio(p);
+    const munKey = normalizeMunicipioKey(p.municipio);
+    const cedKey = cleanNumericId(p.cedula);
+    const entityKey = munKey || cedKey || String(p.id || i);
+    const key = `${mes}-${ano}-${entityKey}`;
+
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      reversedResult.push({
+        ...p,
+        mes,
+        anio: ano,
+      });
+    }
+  }
+
+  return reversedResult.reverse();
+}
+
+function removeMatchingRelacionPagosForHistorialItems(
+  db: any,
+  removedItems: HistorialItem[]
+): { removedCount: number; purgedPeriods: string[] } {
+  if (!Array.isArray(db.relacionPagos) || db.relacionPagos.length === 0 || !Array.isArray(removedItems) || removedItems.length === 0) {
+    return { removedCount: 0, purgedPeriods: [] };
+  }
+
+  const accountingRemoved = removedItems.filter(isAccountingHistorialItem);
+  if (accountingRemoved.length === 0) {
+    return { removedCount: 0, purgedPeriods: [] };
+  }
+
+  const affectedPeriods = new Set<string>();
+  const removedMunKeys = new Set<string>();
+  const removedCedKeys = new Set<string>();
+
+  for (const h of accountingRemoved) {
+    const { mes, ano, hasMes } = extractHistorialMesAnio(h);
+    if (!hasMes) continue;
+    const periodKey = `${mes}-${ano}`;
+    affectedPeriods.add(periodKey);
+
+    const munKey = normalizeMunicipioKey(h.municipio || h.expendio || h.cuentaData?.municipio || h.cuentaData?.expendio);
+    const cedKey = cleanNumericId(h.cedula || h.cuentaData?.cedula);
+    if (munKey) removedMunKeys.add(`${periodKey}|${munKey}`);
+    if (cedKey) removedCedKeys.add(`${periodKey}|${cedKey}`);
+  }
+
+  // Detectar qué periodos afectados quedaron con 0 cuentas de cobro en db.historial
+  const remainingCountByPeriod = new Map<string, number>();
+  for (const h of db.historial || []) {
+    if (!isAccountingHistorialItem(h)) continue;
+    const { mes, ano, hasMes } = extractHistorialMesAnio(h);
+    if (!hasMes) continue;
+    const pk = `${mes}-${ano}`;
+    remainingCountByPeriod.set(pk, (remainingCountByPeriod.get(pk) || 0) + 1);
+  }
+
+  const fullyEmptiedPeriods = new Set<string>();
+  for (const pk of affectedPeriods) {
+    if ((remainingCountByPeriod.get(pk) || 0) === 0) {
+      fullyEmptiedPeriods.add(pk);
+    }
+  }
+
+  const beforeLen = db.relacionPagos.length;
+  const filtered = db.relacionPagos.filter((p: any) => {
+    const { mes, ano, hasMes } = extractRelacionPagoMesAnio(p);
+    if (!hasMes) return true;
+    const pk = `${mes}-${ano}`;
+
+    // Si todo el periodo fue borrado del Historial de Cobros, limpiar por completo ese periodo en Relación de Pagos
+    if (fullyEmptiedPeriods.has(pk)) {
+      return false;
+    }
+
+    if (!affectedPeriods.has(pk)) {
+      return true;
+    }
+
+    const pMun = normalizeMunicipioKey(p.municipio);
+    const pCed = cleanNumericId(p.cedula);
+    if (pMun && removedMunKeys.has(`${pk}|${pMun}`)) {
+      return false;
+    }
+    if (pCed && removedCedKeys.has(`${pk}|${pCed}`)) {
+      return false;
+    }
+    return true;
+  });
+
+  db.relacionPagos = deduplicateRelacionPagos(filtered);
+  const removedCount = Math.max(0, beforeLen - db.relacionPagos.length);
+  const purgedPeriods = Array.from(fullyEmptiedPeriods).map((pk) => pk.replace('-', ' '));
+
+  return { removedCount, purgedPeriods };
+}
+
+function syncSingleHistorialUpdateToRelacionPagos(
+  db: any,
+  previousItem: HistorialItem,
+  updatedItem: HistorialItem
+): boolean {
+  if (!Array.isArray(db.relacionPagos) || db.relacionPagos.length === 0) return false;
+  if (!isAccountingHistorialItem(updatedItem)) return false;
+
+  const prevPeriod = extractHistorialMesAnio(previousItem);
+  const nextPeriod = extractHistorialMesAnio(updatedItem);
+  if (!prevPeriod.hasMes && !nextPeriod.hasMes) return false;
+
+  const prevMun = normalizeMunicipioKey(
+    previousItem.municipio || previousItem.expendio || previousItem.cuentaData?.municipio || previousItem.cuentaData?.expendio
+  );
+  const prevCed = cleanNumericId(previousItem.cedula || previousItem.cuentaData?.cedula);
+
+  const matchIdx = db.relacionPagos.findIndex((p: any) => {
+    const pPeriod = extractRelacionPagoMesAnio(p);
+    const samePeriod =
+      (prevPeriod.hasMes && pPeriod.mes === prevPeriod.mes && pPeriod.ano === prevPeriod.ano) ||
+      (nextPeriod.hasMes && pPeriod.mes === nextPeriod.mes && pPeriod.ano === nextPeriod.ano);
+    if (!samePeriod) return false;
+    const pMun = normalizeMunicipioKey(p.municipio);
+    const pCed = cleanNumericId(p.cedula);
+    return (prevMun && pMun === prevMun) || (prevCed && pCed === prevCed);
+  });
+
+  if (matchIdx === -1) return false;
+
+  const cd = updatedItem.cuentaData;
+  const newMun = normalizeMunicipioKey(cd?.municipio || updatedItem.expendio || db.relacionPagos[matchIdx].municipio);
+  const rawCed = cleanNumericId(cd?.cedula || updatedItem.cedula);
+  const formattedCedula = rawCed ? rawCed.replace(/\B(?=(\d{3})+(?!\d))/g, '.') : db.relacionPagos[matchIdx].cedula;
+  const finalMes = nextPeriod.hasMes ? nextPeriod.mes : db.relacionPagos[matchIdx].mes;
+  const finalAnio = nextPeriod.hasMes ? nextPeriod.ano : db.relacionPagos[matchIdx].anio;
+
+  db.relacionPagos[matchIdx] = {
+    ...db.relacionPagos[matchIdx],
+    centroOperativo: cd?.centroOperativo || db.relacionPagos[matchIdx].centroOperativo,
+    municipio: newMun || db.relacionPagos[matchIdx].municipio,
+    concepto: `PAGO MES ${finalMes} EXPENDIO ${newMun || db.relacionPagos[matchIdx].municipio}`,
+    nombreEncargado: String(cd?.encargado || updatedItem.encargado || db.relacionPagos[matchIdx].nombreEncargado).toUpperCase(),
+    cedula: formattedCedula,
+    valorCancelar: Number(cd?.valorNeto ?? updatedItem.monto ?? db.relacionPagos[matchIdx].valorCancelar) || 0,
+    mes: finalMes,
+    anio: finalAnio,
+  };
+
+  db.relacionPagos = deduplicateRelacionPagos(db.relacionPagos);
+  return true;
+}
+
+function deduplicateCuentasCobroList(cuentas: CuentaCobroResult[]): CuentaCobroResult[] {
+  if (!Array.isArray(cuentas)) return [];
+  const seen = new Set<string>();
+  const reversed: CuentaCobroResult[] = [];
+  for (let i = cuentas.length - 1; i >= 0; i--) {
+    const c = cuentas[i];
+    if (!c) continue;
+    const munKey = normalizeMunicipioKey(c.municipio || c.expendio);
+    const cedKey = cleanNumericId(c.cedula);
+    const key = munKey || cedKey || String(c.id || i);
+    if (!seen.has(key)) {
+      seen.add(key);
+      reversed.push(c);
+    }
+  }
+  return reversed.reverse();
 }
 
 function syncCuentasToRelacionPagos(db: any, cuentas: CuentaCobroResult[], periodo: string) {
@@ -1387,24 +1621,39 @@ function syncCuentasToRelacionPagos(db: any, cuentas: CuentaCobroResult[], perio
   const mesUpper = mes.toUpperCase();
   const anioStr = ano;
 
-  const otherMonths = db.relacionPagos.filter(
-    (p: any) => !(p.mes?.toUpperCase() === mesUpper && String(p.anio || '2026') === anioStr)
-  );
+  const uniqueCuentas = deduplicateCuentasCobroList(cuentas);
+
+  const otherMonths = db.relacionPagos.filter((p: any) => {
+    const { mes: pMes, ano: pAnio, hasMes } = extractRelacionPagoMesAnio(p);
+    if (!hasMes) return true;
+    return !(pMes === mesUpper && pAnio === anioStr);
+  });
+
+  const currentMonthExisting = db.relacionPagos.filter((p: any) => {
+    const { mes: pMes, ano: pAnio, hasMes } = extractRelacionPagoMesAnio(p);
+    return hasMes && pMes === mesUpper && pAnio === anioStr;
+  });
 
   const cleanDigits = (s?: string) => (s || '').replace(/[^0-9]/g, '');
 
-  const newRecords: PagoRelacionItem[] = cuentas.map((c, idx) => {
-    const munKey = (c.municipio || c.expendio || '').trim().toUpperCase();
+  const newRecords: PagoRelacionItem[] = uniqueCuentas.map((c, idx) => {
+    const munKey = normalizeMunicipioKey(c.municipio || c.expendio);
     const cleanCed = cleanDigits(c.cedula);
 
-    const prevItem = db.relacionPagos.find(
-      (p: any) =>
-        p.municipio?.trim().toUpperCase() === munKey ||
-        (cleanCed && cleanDigits(p.cedula) === cleanCed)
-    );
+    const prevItem =
+      currentMonthExisting.find(
+        (p: any) =>
+          normalizeMunicipioKey(p.municipio) === munKey ||
+          (cleanCed && cleanDigits(p.cedula) === cleanCed)
+      ) ||
+      db.relacionPagos.find(
+        (p: any) =>
+          normalizeMunicipioKey(p.municipio) === munKey ||
+          (cleanCed && cleanDigits(p.cedula) === cleanCed)
+      );
     const expItem = (db.expendios || []).find(
       (e: any) =>
-        e.municipio?.trim().toUpperCase() === munKey ||
+        normalizeMunicipioKey(e.municipio || e.localidad) === munKey ||
         (cleanCed && cleanDigits(e.cedula) === cleanCed)
     );
 
@@ -1432,8 +1681,8 @@ function syncCuentasToRelacionPagos(db: any, cuentas: CuentaCobroResult[], perio
       id: `pago-${Date.now()}-${idx + 1}`,
       consecutivo: c.numeroConsecutivo || (idx + 1),
       centroOperativo: c.centroOperativo || resolveCentroOperativo(munKey, ''),
-      municipio: munKey,
-      concepto: `PAGO MES ${mesUpper} EXPENDIO ${munKey}`,
+      municipio: (c.municipio || c.expendio || '').trim().toUpperCase(),
+      concepto: `PAGO MES ${mesUpper} EXPENDIO ${(c.municipio || c.expendio || '').trim().toUpperCase()}`,
       nombreEncargado: (c.encargado || '').toUpperCase(),
       cedula: formattedCedula,
       cuenta: cuentaFinal,
@@ -1445,24 +1694,21 @@ function syncCuentasToRelacionPagos(db: any, cuentas: CuentaCobroResult[], perio
     };
   });
 
-  const currentMonthExisting = db.relacionPagos.filter(
-    (p: any) => p.mes?.toUpperCase() === mesUpper && String(p.anio || '2026') === anioStr
-  );
   const existingKeys = new Set(
-    currentMonthExisting.map((p: any) => (p.municipio || '').trim().toUpperCase())
+    currentMonthExisting.map((p: any) => normalizeMunicipioKey(p.municipio))
   );
 
   let insertados = 0;
   let actualizados = 0;
   for (const r of newRecords) {
-    if (existingKeys.has((r.municipio || '').trim().toUpperCase())) {
+    if (existingKeys.has(normalizeMunicipioKey(r.municipio))) {
       actualizados++;
     } else {
       insertados++;
     }
   }
 
-  db.relacionPagos = [...otherMonths, ...newRecords];
+  db.relacionPagos = deduplicateRelacionPagos([...otherMonths, ...newRecords]);
   return {
     totalSynced: newRecords.length,
     insertados,
@@ -1536,32 +1782,28 @@ const DEFAULT_RELACION_PAGOS: PagoRelacionItem[] = [];
 
 function deduplicateHistorial(historialList: HistorialItem[]): HistorialItem[] {
   if (!Array.isArray(historialList)) return [];
-  const cleanDigits = (s?: string) => String(s || '').replace(/[^0-9]/g, '');
   const seenKeys = new Set<string>();
   const result: HistorialItem[] = [];
 
   for (const h of historialList) {
-    const tipo = (h.tipo || '').trim();
+    if (!h || typeof h !== 'object') continue;
     // Excluir estrictamente actualizaciones de perfil, firmas escaneadas o novedades de maestro
     // La contabilidad del historial SOLO debe contener cuentas de cobro generadas por el Administrador
-    if (
-      tipo === 'Actualización' ||
-      tipo === 'Actualización Maestro' ||
-      tipo === 'Cuenta de Cobro Firmada' ||
-      tipo === 'Actualización de Perfil'
-    ) {
+    if (!isAccountingHistorialItem(h)) {
       continue;
     }
 
-    const periodoStr = (h.periodo || h.cuentaData?.periodo || '').toUpperCase();
-    const { mes, ano } = extractMesAno(periodoStr);
-    const ced = cleanDigits(h.cedula || h.cuentaData?.cedula);
-    const mun = (h.expendio || h.cuentaData?.municipio || h.cuentaData?.expendio || '').trim().toUpperCase();
-    const key = `${mes}-${ano}-${ced || mun}`;
+    const { mes, ano } = extractHistorialMesAnio(h);
+    const mun = normalizeMunicipioKey(h.municipio || h.expendio || h.cuentaData?.municipio || h.cuentaData?.expendio);
+    const ced = cleanNumericId(h.cedula || h.cuentaData?.cedula);
+    const entityKey = mun || ced || String(h.id || '');
+    const key = `${mes}-${ano}-${entityKey}`;
     if (!seenKeys.has(key)) {
       seenKeys.add(key);
       result.push({
         ...h,
+        mes,
+        anio: ano,
         tipo: 'Cuenta de Cobro',
       });
     }
@@ -7052,10 +7294,9 @@ app.post('/api/admin/cuentas-cobro', requireAdmin, async (req, res) => {
       }));
 
       db.historial = (db.historial || []).filter((h) => {
-        const p = (h.periodo || '').toUpperCase();
-        const cP = (h.cuentaData?.periodo || '').toUpperCase();
-        const matchesPeriodo = (p.includes(mesUpper) && p.includes(anioStr)) || (cP.includes(mesUpper) && cP.includes(anioStr));
-        return !(matchesPeriodo && h.tipo === 'Cuenta de Cobro');
+        if (!isAccountingHistorialItem(h)) return true;
+        const { mes: hMes, ano: hAnio, hasMes } = extractHistorialMesAnio(h);
+        return !(hasMes && hMes === mesUpper && hAnio === anioStr);
       });
 
       db.historial = deduplicateHistorial([...newHistorialItems, ...db.historial]);
@@ -7694,6 +7935,10 @@ app.post('/api/admin/upload-cuentas-cobro-excel', uploadExcel.any(), requireAdmi
       cuentasGeneradas.push(itemResult);
     });
 
+    const cuentasUnicas = deduplicateCuentasCobroList(cuentasGeneradas);
+    cuentasGeneradas.length = 0;
+    cuentasGeneradas.push(...cuentasUnicas);
+
     const { mes, ano } = extractMesAno(periodoActual);
     const mesUpper = mes.toUpperCase();
     const anioStr = ano;
@@ -7706,9 +7951,9 @@ app.post('/api/admin/upload-cuentas-cobro-excel', uploadExcel.any(), requireAdmi
       cuentasGeneradas.forEach((itemResult) => {
         const matchedExp = database.expendios.find(
           (e) =>
-            (e.municipio || '').toLowerCase() === (itemResult.municipio || '').toLowerCase() ||
-            (e.localidad || '').toLowerCase() === (itemResult.municipio || '').toLowerCase() ||
-            (e.cedula && itemResult.cedula && e.cedula.replace(/[^0-9]/g, '') === itemResult.cedula.replace(/[^0-9]/g, ''))
+            normalizeMunicipioKey(e.municipio) === normalizeMunicipioKey(itemResult.municipio) ||
+            normalizeMunicipioKey(e.localidad) === normalizeMunicipioKey(itemResult.municipio) ||
+            (e.cedula && itemResult.cedula && cleanNumericId(e.cedula) === cleanNumericId(itemResult.cedula))
         );
         if (matchedExp) {
           if (itemResult.cargoBasico > 0) matchedExp.valorMensual = itemResult.cargoBasico;
@@ -7721,21 +7966,20 @@ app.post('/api/admin/upload-cuentas-cobro-excel', uploadExcel.any(), requireAdmi
         }
       });
 
-      // 2. Remove previous history records of type Cuenta de Cobro for this month/year
+      // 2. Remove previous history records of type Cuenta de Cobro for this month/year using canonical period matching
       database.historial = (database.historial || []).filter((h) => {
-        const p = (h.periodo || '').toUpperCase();
-        const cP = (h.cuentaData?.periodo || '').toUpperCase();
-        const matchesPeriodo = (p.includes(mesUpper) && p.includes(anioStr)) || (cP.includes(mesUpper) && cP.includes(anioStr));
-        return !(matchesPeriodo && h.tipo === 'Cuenta de Cobro');
+        if (!isAccountingHistorialItem(h)) return true;
+        const { mes: hMes, ano: hAnio, hasMes } = extractHistorialMesAnio(h);
+        return !(hasMes && hMes === mesUpper && hAnio === anioStr);
       });
 
       // 3. Save newly parsed cuentas into history (cargoBasico strictly from Excel upload for this period)
       const newHistItems: HistorialItem[] = cuentasGeneradas.map((itemResult, idx) => {
         const matchedExp = database.expendios.find(
           (e) =>
-            (e.municipio || '').toLowerCase() === (itemResult.municipio || '').toLowerCase() ||
-            (e.localidad || '').toLowerCase() === (itemResult.municipio || '').toLowerCase() ||
-            (e.cedula && itemResult.cedula && e.cedula.replace(/[^0-9]/g, '') === itemResult.cedula.replace(/[^0-9]/g, ''))
+            normalizeMunicipioKey(e.municipio) === normalizeMunicipioKey(itemResult.municipio) ||
+            normalizeMunicipioKey(e.localidad) === normalizeMunicipioKey(itemResult.municipio) ||
+            (e.cedula && itemResult.cedula && cleanNumericId(e.cedula) === cleanNumericId(itemResult.cedula))
         );
         return {
           id: `hist-excel-${Date.now()}-${idx}`,
@@ -7763,6 +8007,8 @@ app.post('/api/admin/upload-cuentas-cobro-excel', uploadExcel.any(), requireAdmi
 
       if (cargarAContabilidad) {
         contabilidadSyncResult = syncCuentasToRelacionPagos(database, cuentasGeneradas, periodoActual);
+      } else if (Array.isArray(database.relacionPagos)) {
+        database.relacionPagos = deduplicateRelacionPagos(database.relacionPagos);
       }
     }, { immediateCloudSync: true, throwOnCloudError: true });
 
@@ -7827,11 +8073,15 @@ app.post('/api/admin/relacion-pagos/sync-from-cuentas-cobro', async (req, res) =
     const anioStr = ano;
 
     if (!cuentas || !Array.isArray(cuentas) || cuentas.length === 0) {
-      // Find from history matching this periodo or latest
-      const histMatching = (db.historial || [])
-        .filter((h: any) => h.cuentaData && (!periodo || h.periodo?.toUpperCase().includes(periodo.toUpperCase()) || extractMesAno(h.periodo).mes === mesUpper))
+      // Find from history matching strictly this month and year
+      const histMatching = deduplicateHistorial(db.historial || [])
+        .filter((h: any) => {
+          if (!h.cuentaData) return false;
+          const { mes: hMes, ano: hAnio, hasMes } = extractHistorialMesAnio(h);
+          return hasMes && hMes === mesUpper && hAnio === anioStr;
+        })
         .map((h: any) => h.cuentaData);
-      
+
       if (histMatching.length > 0) {
         cuentas = histMatching;
       }
@@ -7844,14 +8094,19 @@ app.post('/api/admin/relacion-pagos/sync-from-cuentas-cobro', async (req, res) =
       });
     }
 
-    // Ensure all accounts are archived in db.historial
-    const newHistItems: HistorialItem[] = cuentas.map((c, idx) => ({
+    const dedupedCuentas = deduplicateCuentasCobroList(cuentas);
+
+    // Ensure all accounts are archived in db.historial without duplicates
+    const newHistItems: HistorialItem[] = dedupedCuentas.map((c, idx) => ({
       id: `hist-sync-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
       periodo: c.periodo || periodo,
+      mes: mesUpper,
+      anio: anioStr,
       tipo: 'Cuenta de Cobro',
       encargado: c.encargado,
       cedula: c.cedula,
       expendio: c.municipio || c.expendio,
+      municipio: c.municipio || c.expendio,
       monto: c.valorNeto,
       fecha: new Date().toISOString().split('T')[0],
       estado: 'Procesado',
@@ -7859,18 +8114,17 @@ app.post('/api/admin/relacion-pagos/sync-from-cuentas-cobro', async (req, res) =
       cuentaData: c,
     }));
 
-    const { totalNeto, syncResult } = await mutateDatabase((db) => {
-      // Remove existing matching accounts from history to avoid duplicates
-      db.historial = db.historial.filter((h) => {
-        const p = (h.periodo || '').toUpperCase();
-        const cP = (h.cuentaData?.periodo || '').toUpperCase();
-        const matchesPeriodo = (p.includes(mesUpper) && p.includes(anioStr)) || (cP.includes(mesUpper) && cP.includes(anioStr));
-        return !(matchesPeriodo && h.tipo === 'Cuenta de Cobro');
+    const { totalNeto, syncResult } = await mutateDatabase((dbDraft) => {
+      // Remove existing matching accounts from history for this month & year to avoid duplicates
+      dbDraft.historial = (dbDraft.historial || []).filter((h) => {
+        if (!isAccountingHistorialItem(h)) return true;
+        const { mes: hMes, ano: hAnio, hasMes } = extractHistorialMesAnio(h);
+        return !(hasMes && hMes === mesUpper && hAnio === anioStr);
       });
 
-      db.historial = [...newHistItems, ...db.historial];
-      const resSync = syncCuentasToRelacionPagos(db, cuentas, periodo);
-      const total = cuentas.reduce((acc, c) => acc + (c.valorNeto || 0), 0);
+      dbDraft.historial = deduplicateHistorial([...newHistItems, ...dbDraft.historial]);
+      const resSync = syncCuentasToRelacionPagos(dbDraft, dedupedCuentas, periodo);
+      const total = dedupedCuentas.reduce((acc, c) => acc + (c.valorNeto || 0), 0);
       return { totalNeto: total, syncResult: resSync };
     }, { immediateCloudSync: true, forceCloudSync: true, throwOnCloudError: true });
 
@@ -7891,11 +8145,12 @@ app.post('/api/admin/relacion-pagos/sync-from-cuentas-cobro', async (req, res) =
   }
 });
 
-// 7. Admin: Historial (Lectura directa desde memoria maestra con normalización numérica de cobros)
+// 7. Admin: Historial (Lectura directa desde memoria maestra con normalización numérica de cobros y deduplicación)
 app.get(['/api/admin/historial', '/api/historial'], async (req, res) => {
   try {
     const localDb = loadDatabase();
-    const rows = Array.isArray(localDb.historial) ? localDb.historial : [];
+    const rawRows = Array.isArray(localDb.historial) ? localDb.historial : [];
+    const rows = deduplicateHistorial(rawRows);
     const normalized = rows.map((h: any) => {
       const cd = (h.cuentaData || {}) as any;
       const cargoBasico = Number(cd.cargoBasico ?? h.valorBase ?? 0);
@@ -7929,54 +8184,101 @@ app.get(['/api/admin/historial', '/api/historial'], async (req, res) => {
     res.json({ success: true, data: normalized });
   } catch (err: any) {
     const localDb = loadDatabase();
-    res.json({ success: true, data: localDb.historial || [] });
+    res.json({ success: true, data: deduplicateHistorial(localDb.historial || []) });
   }
 });
 
-// Delete single history item
+// Delete single history item (and synchronize deletion with Relación de Pagos)
 app.delete('/api/admin/historial/:id', async (req, res) => {
   const { id } = req.params;
   try {
-    await mutateDatabase((db) => {
-      db.historial = db.historial.filter((item) => item.id !== id);
-      return db.historial;
+    const syncInfo = await mutateDatabase((db) => {
+      const removedItems = (db.historial || []).filter(
+        (item) => item.id === id || item.cuentaData?.id === id
+      );
+      db.historial = (db.historial || []).filter(
+        (item) => item.id !== id && item.cuentaData?.id !== id
+      );
+      const pagosSync = removeMatchingRelacionPagosForHistorialItems(db, removedItems);
+      return {
+        historialEliminados: removedItems.length,
+        relacionPagosEliminados: pagosSync.removedCount,
+        periodosLimpiados: pagosSync.purgedPeriods,
+      };
     }, { immediateCloudSync: true, throwOnCloudError: true });
-    res.json({ success: true, cloudPersisted: true, message: 'Registro de historial eliminado con éxito.' });
+
+    res.json({
+      success: true,
+      cloudPersisted: true,
+      ...syncInfo,
+      message:
+        syncInfo.relacionPagosEliminados > 0
+          ? `Registro eliminado del historial y sincronizado (${syncInfo.relacionPagosEliminados} registro(s) eliminado(s) en Relación de Pagos).`
+          : 'Registro de historial eliminado con éxito.',
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, cloudPersisted: false, message: err.message });
   }
 });
 
-// Batch delete history items
+// Batch delete history items (and synchronize deletions with Relación de Pagos)
 app.post('/api/admin/historial/delete-batch', async (req, res) => {
   const { ids } = req.body;
   if (!Array.isArray(ids) || ids.length === 0) {
     return res.status(400).json({ success: false, message: 'No se enviaron IDs para eliminar.' });
   }
   try {
-    const idSet = new Set(ids);
-    await mutateDatabase((db) => {
-      db.historial = db.historial.filter((item) => !idSet.has(item.id));
-      return db.historial;
+    const idSet = new Set(ids.map((x: any) => String(x)));
+    const syncInfo = await mutateDatabase((db) => {
+      const removedItems = (db.historial || []).filter(
+        (item) => idSet.has(String(item.id)) || (item.cuentaData?.id && idSet.has(String(item.cuentaData.id)))
+      );
+      db.historial = (db.historial || []).filter(
+        (item) => !idSet.has(String(item.id)) && !(item.cuentaData?.id && idSet.has(String(item.cuentaData.id)))
+      );
+      const pagosSync = removeMatchingRelacionPagosForHistorialItems(db, removedItems);
+      return {
+        historialEliminados: removedItems.length,
+        relacionPagosEliminados: pagosSync.removedCount,
+        periodosLimpiados: pagosSync.purgedPeriods,
+      };
     }, { immediateCloudSync: true, throwOnCloudError: true });
-    res.json({ success: true, cloudPersisted: true, message: `Se eliminaron ${ids.length} cuentas de cobro del historial.` });
+
+    res.json({
+      success: true,
+      cloudPersisted: true,
+      ...syncInfo,
+      message:
+        syncInfo.relacionPagosEliminados > 0
+          ? `Se eliminaron ${syncInfo.historialEliminados} cuenta(s) del Historial de Cobros y ${syncInfo.relacionPagosEliminados} registro(s) sincronizados de la Relación de Pagos.`
+          : `Se eliminaron ${syncInfo.historialEliminados || ids.length} cuentas de cobro del historial.`,
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, cloudPersisted: false, message: err.message });
   }
 });
 
-// Clear all history
+// Clear all history (and synchronize by clearing Relación de Pagos)
 const handleClearAllHistory = async (req: any, res: any) => {
   if (!authorizeDestructiveAction(req, res, 'CLEAR_ALL_HISTORIAL')) return;
 
   try {
     let count = 0;
+    let pagosCount = 0;
     await mutateDatabase((db) => {
-      count = db.historial.length;
+      count = Array.isArray(db.historial) ? db.historial.length : 0;
+      pagosCount = Array.isArray(db.relacionPagos) ? db.relacionPagos.length : 0;
       db.historial = [];
+      db.relacionPagos = [];
       return db.historial;
     }, { immediateCloudSync: true, forceCloudSync: true, throwOnCloudError: true });
-    res.json({ success: true, cloudPersisted: true, message: `Se limpió todo el historial (${count} registros).` });
+    res.json({
+      success: true,
+      cloudPersisted: true,
+      historialEliminados: count,
+      relacionPagosEliminados: pagosCount,
+      message: `Se limpió todo el historial (${count} registros) y se sincronizó la Relación de Pagos (${pagosCount} registros eliminados).`,
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, cloudPersisted: false, message: err.message });
   }
@@ -8072,6 +8374,8 @@ app.put('/api/admin/historial/:id', async (req, res) => {
         detalles: `Cuenta de Cobro CAMARCA SAS (${newCuentaData.municipio} - Neto: $${valorNeto.toLocaleString('es-CO')})`,
         cuentaData: newCuentaData,
       };
+
+      syncSingleHistorialUpdateToRelacionPagos(db, existing, db.historial[idx]);
 
       return db.historial[idx];
     }, { immediateCloudSync: true, forceCloudSync: true, throwOnCloudError: true });
@@ -11401,17 +11705,17 @@ app.get(['/api/admin/relacion-pagos', '/api/relacion-pagos'], async (req, res) =
   const { mes, anio } = req.query;
   try {
     const localDb = loadDatabase();
-    let list = [...(localDb.relacionPagos || [])];
+    let list = deduplicateRelacionPagos(localDb.relacionPagos || []);
     const cuentasCargadas = localDb.cuentasCargadas || [];
 
     if (mes) {
       const targetMes = String(mes).trim().toUpperCase();
-      list = list.filter((p) => (p.mes || '').toUpperCase() === targetMes);
+      list = list.filter((p) => extractRelacionPagoMesAnio(p).mes === targetMes);
     }
 
     if (anio) {
       const targetAnio = String(anio).trim();
-      list = list.filter((p) => String(p.anio || '2026') === targetAnio);
+      list = list.filter((p) => extractRelacionPagoMesAnio(p).ano === targetAnio);
     }
 
     const updatedList = list.map((item) => {
@@ -11440,16 +11744,16 @@ app.get(['/api/admin/relacion-pagos', '/api/relacion-pagos'], async (req, res) =
     res.json({ success: true, data: updatedList });
   } catch (err: any) {
     const localDb = loadDatabase();
-    let list = localDb.relacionPagos || [];
+    let list = deduplicateRelacionPagos(localDb.relacionPagos || []);
 
     if (mes) {
       const targetMes = String(mes).trim().toUpperCase();
-      list = list.filter((p) => (p.mes || '').toUpperCase() === targetMes);
+      list = list.filter((p) => extractRelacionPagoMesAnio(p).mes === targetMes);
     }
 
     if (anio) {
       const targetAnio = String(anio).trim();
-      list = list.filter((p) => String(p.anio || '2026') === targetAnio);
+      list = list.filter((p) => extractRelacionPagoMesAnio(p).ano === targetAnio);
     }
 
     res.json({ success: true, data: list });
@@ -11525,9 +11829,11 @@ const handleGenerarRelacionPagos = async (req: express.Request, res: express.Res
     await mutateDatabase((db) => {
       if (!Array.isArray(db.relacionPagos)) db.relacionPagos = [];
 
-      const existingOtherMonths = db.relacionPagos.filter(
-        (p) => !(p.mes?.toUpperCase() === mesNorm && String(p.anio || '2026') === anioNorm)
-      );
+      const existingOtherMonths = db.relacionPagos.filter((p) => {
+        const { mes: pMes, ano: pAnio, hasMes } = extractRelacionPagoMesAnio(p);
+        if (!hasMes) return true;
+        return !(pMes === mesNorm && pAnio === anioNorm);
+      });
 
       const cuentasCargadas = db.cuentasCargadas || [];
       const cleanDigits = (s?: string) => (s || '').replace(/[^0-9]/g, '');
@@ -11601,7 +11907,7 @@ const handleGenerarRelacionPagos = async (req: express.Request, res: express.Res
         };
       });
 
-      db.relacionPagos = [...existingOtherMonths, ...generatedItems];
+      db.relacionPagos = deduplicateRelacionPagos([...existingOtherMonths, ...generatedItems]);
     }, { immediateCloudSync: true, throwOnCloudError: true });
 
     res.json({
@@ -11982,12 +12288,14 @@ app.post('/api/admin/relacion-pagos/import-excel', uploadExcel.any(), requireAdm
     await mutateDatabase((db) => {
       if (!Array.isArray(db.relacionPagos)) db.relacionPagos = [];
 
-      // Replace entries for this month
-      const existingOther = db.relacionPagos.filter(
-        (p) => !(p.mes?.toUpperCase() === mes && String(p.anio || '2026') === anio)
-      );
+      // Replace entries for this month using canonical period matching and deduplicate
+      const existingOther = db.relacionPagos.filter((p) => {
+        const { mes: pMes, ano: pAnio, hasMes } = extractRelacionPagoMesAnio(p);
+        if (!hasMes) return true;
+        return !(pMes === mes && pAnio === anio);
+      });
 
-      db.relacionPagos = [...existingOther, ...importedItems];
+      db.relacionPagos = deduplicateRelacionPagos([...existingOther, ...importedItems]);
     }, { immediateCloudSync: true, throwOnCloudError: true });
 
     res.json({

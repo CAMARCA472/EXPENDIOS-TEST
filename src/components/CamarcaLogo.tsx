@@ -1,7 +1,8 @@
 import React from 'react';
+import camarcaLogoAsset from '../assets/camarca-logo.png';
 
-export const CAMARCA_LOGO_SRC =
-  '/assets/aistudio/Captura_de_pantalla_2025-04-25_090531_c263b134.png';
+export const CAMARCA_LOGO_PUBLIC_URL = '/camarca-logo.png';
+export const CAMARCA_LOGO_SRC = camarcaLogoAsset || CAMARCA_LOGO_PUBLIC_URL;
 
 interface CamarcaLogoProps {
   className?: string;
@@ -27,6 +28,13 @@ export const CamarcaLogo: React.FC<CamarcaLogoProps> = ({
         style={{ height: `${height}px`, width: 'auto' }}
         className="object-contain block shrink-0"
         draggable={false}
+        onError={(e) => {
+          const img = e.currentTarget;
+          if (!img.dataset.fallbackTried) {
+            img.dataset.fallbackTried = '1';
+            img.src = CAMARCA_LOGO_PUBLIC_URL;
+          }
+        }}
       />
     </div>
   );

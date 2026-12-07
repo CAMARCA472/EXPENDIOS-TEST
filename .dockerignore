@@ -6,7 +6,6 @@ data
 database
 uploads
 public/assets/aistudio/*
-!public/assets/aistudio/Captura_de_pantalla_2025-04-25_090531_c263b134.png
 .env
 .env.*
 !.env.example

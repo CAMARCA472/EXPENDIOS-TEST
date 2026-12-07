@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { UserSession, Role } from '../types';
+import { CAMARCA_LOGO_SRC, CAMARCA_LOGO_PUBLIC_URL } from './CamarcaLogo';
 import { 
   KeyRound, 
   AlertCircle, 
@@ -275,10 +276,17 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess, onClearN
             <div className="text-center mb-6">
               <div className="inline-flex items-center justify-center w-24 h-24 rounded-2xl bg-white border border-amber-400/30 shadow-lg p-1.5 mb-3 overflow-hidden">
                 <img
-                  src="/assets/aistudio/Captura_de_pantalla_2025-04-25_090531_c263b134.png"
+                  src={CAMARCA_LOGO_SRC}
                   alt="CAMARCA Soluciones Logísticas"
                   className="w-full h-full object-contain"
                   draggable={false}
+                  onError={(e) => {
+                    const img = e.currentTarget;
+                    if (!img.dataset.fallbackTried) {
+                      img.dataset.fallbackTried = '1';
+                      img.src = CAMARCA_LOGO_PUBLIC_URL;
+                    }
+                  }}
                 />
               </div>
               <h2 className="text-2xl font-bold text-slate-100 tracking-tight">Acceso al Sistema</h2>

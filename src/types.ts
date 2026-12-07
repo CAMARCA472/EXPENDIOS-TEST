@@ -171,10 +171,13 @@ export interface TrazabilidadExpendio {
 export interface HistorialItem {
   id: string;
   periodo: string;
+  mes?: string;
+  anio?: string;
   tipo: 'Cuenta de Cobro' | 'Trazabilidad' | 'Actualización' | 'Creación' | 'Eliminación' | string;
   encargado: string;
   cedula: string;
   expendio: string;
+  municipio?: string;
   monto: number;
   valorBase?: number;
   fecha: string;

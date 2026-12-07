@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { UserSession, Role, ThemeMode } from '../types';
+import { CAMARCA_LOGO_SRC, CAMARCA_LOGO_PUBLIC_URL } from './CamarcaLogo';
 import { 
   ShieldCheck, 
   Building2, 
@@ -429,10 +430,17 @@ export const Header: React.FC<HeaderProps> = ({
         <div className="flex items-center space-x-2 sm:space-x-2.5 shrink-0">
           <div className="bg-white p-0.5 rounded-xl shadow-sm border border-slate-200/90 flex items-center justify-center h-9 w-9 sm:h-11 sm:w-11 overflow-hidden shrink-0">
             <img
-              src="/assets/aistudio/Captura_de_pantalla_2025-04-25_090531_c263b134.png"
+              src={CAMARCA_LOGO_SRC}
               alt="CAMARCA Soluciones Logísticas"
               className="h-full w-full object-contain"
               draggable={false}
+              onError={(e) => {
+                const img = e.currentTarget;
+                if (!img.dataset.fallbackTried) {
+                  img.dataset.fallbackTried = '1';
+                  img.src = CAMARCA_LOGO_PUBLIC_URL;
+                }
+              }}
             />
           </div>
           <div>

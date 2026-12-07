@@ -6,6 +6,7 @@ import { numeroALetras } from './numeroALetras';
 import { isRealPhoto } from './photoValidation';
 import { generateNoDisponibleSvg } from '../lib/noDisponibleSvg';
 import { calcularMultiploSuperior50 } from './billingMath';
+import camarcaLogoAsset from '../assets/camarca-logo.png';
 
 function extractMesAno(periodoStr: string) {
   const clean = (periodoStr || '').toUpperCase();
@@ -33,53 +34,63 @@ function formatCurrency(val?: number) {
   return `$ ${num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.')}`;
 }
 
-export const CAMARCA_LOGO_URL =
-  '/assets/aistudio/Captura_de_pantalla_2025-04-25_090531_c263b134.png';
+export const CAMARCA_LOGO_URL = camarcaLogoAsset || '/camarca-logo.png';
 
 let cachedLogoDataUrl: string | null = null;
 
 export async function getCamarcaLogoDataUrl(): Promise<string> {
   if (cachedLogoDataUrl) return cachedLogoDataUrl;
-  try {
-    const response = await fetch(CAMARCA_LOGO_URL, { cache: 'force-cache' });
-    if (response.ok) {
-      const blob = await response.blob();
-      const dataUrl = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : '');
-        reader.onerror = () => resolve('');
-        reader.readAsDataURL(blob);
-      });
-      if (dataUrl) {
-        cachedLogoDataUrl = dataUrl;
-        return cachedLogoDataUrl;
-      }
-    }
-
-    // Fallback via Image + Canvas preserving native aspect ratio
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    const loaded = await new Promise<boolean>((resolve) => {
-      img.onload = () => resolve(true);
-      img.onerror = () => resolve(false);
-      img.src = CAMARCA_LOGO_URL;
-    });
-
-    if (loaded && img.naturalWidth > 0 && img.naturalHeight > 0) {
-      const canvas = document.createElement('canvas');
-      canvas.width = img.naturalWidth;
-      canvas.height = img.naturalHeight;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(img, 0, 0);
-        cachedLogoDataUrl = canvas.toDataURL('image/png');
-      }
-    }
-    return cachedLogoDataUrl || '';
-  } catch (e) {
-    console.warn('No se pudo cargar el logo oficial de CAMARCA:', e);
-    return '';
+  if (typeof CAMARCA_LOGO_URL === 'string' && CAMARCA_LOGO_URL.startsWith('data:image/')) {
+    cachedLogoDataUrl = CAMARCA_LOGO_URL;
+    return cachedLogoDataUrl;
   }
+
+  const candidateUrls = Array.from(new Set([CAMARCA_LOGO_URL, '/camarca-logo.png'].filter(Boolean)));
+  for (const url of candidateUrls) {
+    try {
+      const response = await fetch(url, { cache: 'force-cache' });
+      if (response.ok) {
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.startsWith('image/')) {
+          const blob = await response.blob();
+          const dataUrl = await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+            reader.onerror = () => resolve('');
+            reader.readAsDataURL(blob);
+          });
+          if (dataUrl && dataUrl.startsWith('data:image/')) {
+            cachedLogoDataUrl = dataUrl;
+            return cachedLogoDataUrl;
+          }
+        }
+      }
+
+      // Fallback via Image + Canvas preserving native aspect ratio
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      const loaded = await new Promise<boolean>((resolve) => {
+        img.onload = () => resolve(true);
+        img.onerror = () => resolve(false);
+        img.src = url;
+      });
+
+      if (loaded && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0);
+          cachedLogoDataUrl = canvas.toDataURL('image/png');
+          return cachedLogoDataUrl;
+        }
+      }
+    } catch (e) {
+      console.warn('No se pudo cargar el logo oficial de CAMARCA desde', url, e);
+    }
+  }
+  return cachedLogoDataUrl || '';
 }
 
 // Helper to render concept text with selective bold tokens and word wrapping

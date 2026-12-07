@@ -293,9 +293,22 @@ export const RelacionPagosPanel: React.FC = () => {
     }
   };
 
+  const fetchPagosDataRef = useRef(fetchPagosData);
+  fetchPagosDataRef.current = fetchPagosData;
+
   useEffect(() => {
     fetchPagosData();
   }, [mes, anio]);
+
+  useEffect(() => {
+    const handleRelacionPagosUpdated = () => {
+      fetchPagosDataRef.current();
+    };
+    window.addEventListener('camarca_relacion_pagos_updated', handleRelacionPagosUpdated);
+    return () => {
+      window.removeEventListener('camarca_relacion_pagos_updated', handleRelacionPagosUpdated);
+    };
+  }, []);
 
   // Handler: Sincronizar / Generar automáticamente desde Expendios del sistema
   const handleAutoGenerate = async () => {
