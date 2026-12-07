@@ -134,7 +134,11 @@ import {
   CLEAN_ADMIN_CEDULA,
   CLIENTE_472_NIT,
   CLIENTE_472_NIT_DISPLAY,
+  CLIENTE_472_USER_DISPLAY,
+  CLIENTE_472_MUNICIPIO,
   ADMIN_ACCESS_PASSWORD,
+  verifyAdminAccessPassword,
+  verifyCliente472Password,
   resolveAuthorizedAdminCedula,
   isAuthorizedAdminCedula,
   isCliente472Nit,
@@ -947,7 +951,7 @@ function registrarIngresoUsuario(
     fechaFormateada,
     fechaCorta,
     usuario: isCliente472Nit(cleanCed)
-      ? usuario || 'CLIENTE 4-72 (SERVICIOS POSTALES NACIONALES)'
+      ? usuario || CLIENTE_472_USER_DISPLAY
       : matchedExpendio?.encargado || usuario,
     cedulaOrNit: isCliente472Nit(cleanCed)
       ? CLIENTE_472_NIT_DISPLAY
@@ -4268,7 +4272,7 @@ app.post('/api/auth/login', loginRateLimiter, (req, res) => {
       });
     }
 
-    if (providedPassword !== ADMIN_ACCESS_PASSWORD) {
+    if (!verifyAdminAccessPassword(providedPassword)) {
       registrarIngresoUsuario(
         db,
         req,
@@ -4426,14 +4430,45 @@ app.post('/api/auth/login', loginRateLimiter, (req, res) => {
   }
 
   // Verificar si corresponde al Cliente 4-72 (NIT 900.062.917-9 / 9000629179 / 900062917)
+  // Requiere contraseña adicional (cédula del supervisor Luis Carlos Niño) igual que Administradores
   if (isCliente472Nit(searchVal)) {
+    const providedPassword = String(req.body.adminPassword || req.body.password || '').trim();
+    if (!providedPassword) {
+      return res.status(401).json({
+        success: false,
+        requiresPassword: true,
+        passwordContext: 'cliente472',
+        message: 'Por seguridad, ingresa la contraseña adicional del usuario Cliente 4-72 para continuar.',
+      });
+    }
+
+    if (!verifyCliente472Password(providedPassword)) {
+      registrarIngresoUsuario(
+        db,
+        req,
+        CLIENTE_472_USER_DISPLAY,
+        CLIENTE_472_NIT_DISPLAY,
+        'cliente',
+        CLIENTE_472_MUNICIPIO,
+        'login',
+        false,
+        `Intento fallido de ingreso Cliente 4-72 (${CLIENTE_472_USER_DISPLAY}) con contraseña adicional incorrecta`
+      );
+      return res.status(401).json({
+        success: false,
+        requiresPassword: true,
+        passwordContext: 'cliente472',
+        message: 'Contraseña adicional incorrecta para el acceso Cliente 4-72. Verifique e intente nuevamente.',
+      });
+    }
+
     const authUser: AuthenticatedUser = {
       cedula: CLIENTE_472_NIT,
       roles: ['cliente'],
       role: 'cliente',
       expendioId: '',
-      name: 'CLIENTE 4-72 (SERVICIOS POSTALES NACIONALES)',
-      municipio: 'SEDE NACIONAL 4-72',
+      name: CLIENTE_472_USER_DISPLAY,
+      municipio: CLIENTE_472_MUNICIPIO,
       isMultiRoleAdmin: false,
       isCleanAdmin: false,
       issuedAt: Date.now(),
@@ -4452,13 +4487,13 @@ app.post('/api/auth/login', loginRateLimiter, (req, res) => {
     registrarIngresoUsuario(
       db,
       req,
-      'CLIENTE 4-72 (SERVICIOS POSTALES NACIONALES)',
+      CLIENTE_472_USER_DISPLAY,
       CLIENTE_472_NIT_DISPLAY,
       'cliente',
-      'SEDE NACIONAL 4-72',
+      CLIENTE_472_MUNICIPIO,
       'login',
       true,
-      `Ingreso exitoso del Cliente 4-72 (NIT ${CLIENTE_472_NIT_DISPLAY}) al Módulo de Consulta de Expendios`
+      `Ingreso exitoso de ${CLIENTE_472_USER_DISPLAY} (NIT ${CLIENTE_472_NIT_DISPLAY}) al Módulo de Consulta de Expendios`
     );
 
     return res.json({
@@ -4472,7 +4507,7 @@ app.post('/api/auth/login', loginRateLimiter, (req, res) => {
         role: 'cliente',
         roles: ['cliente'],
         cedulaOrNit: CLIENTE_472_NIT_DISPLAY,
-        name: 'CLIENTE 4-72 (SERVICIOS POSTALES NACIONALES)',
+        name: CLIENTE_472_USER_DISPLAY,
         isMultiRoleAdmin: false,
         isCleanAdmin: false,
         token,
@@ -4603,7 +4638,7 @@ app.get('/api/auth/me', requireAuthenticatedUser, (req: AuthRequest, res) => {
       : normCed === CLEAN_ADMIN_CEDULA
       ? 'ADMINISTRADOR CAMARCA S.A.S.'
       : isCliente472Nit(normCed)
-      ? 'CLIENTE 4-72 (SERVICIOS POSTALES NACIONALES)'
+      ? CLIENTE_472_USER_DISPLAY
       : ownExpendio?.encargado || user.name;
 
   res.json({
@@ -4614,7 +4649,7 @@ app.get('/api/auth/me', requireAuthenticatedUser, (req: AuthRequest, res) => {
       role: user.role || user.roles[0],
       expendioId: user.expendioId,
       name: resolvedName,
-      municipio: normCed === ADMIN_CEDULA ? 'GIRON' : isCliente472Nit(normCed) ? 'SEDE NACIONAL 4-72' : user.municipio,
+      municipio: normCed === ADMIN_CEDULA ? 'GIRON' : isCliente472Nit(normCed) ? CLIENTE_472_MUNICIPIO : user.municipio,
       isMultiRoleAdmin: user.isMultiRoleAdmin,
       expendioData: ownExpendio,
     },
@@ -8181,6 +8216,29 @@ app.get(['/api/admin/historial', '/api/historial'], async (req, res) => {
         },
       };
     });
+    const getHistorialChronoScore = (h: any): number => {
+      const { mes, ano, hasMes } = extractHistorialMesAnio(h);
+      if (hasMes) {
+        const yearNum = Number(ano) || 2026;
+        const monthIdx = MESES_CANONICOS.indexOf(mes);
+        return yearNum * 100 + (monthIdx >= 0 ? monthIdx + 1 : 0);
+      }
+      const fechaStr = String(h?.fecha || '');
+      const m = fechaStr.match(/^(\d{4})-(\d{2})/);
+      if (m) {
+        return Number(m[1]) * 100 + Number(m[2]);
+      }
+      return 0;
+    };
+
+    normalized.sort((a: any, b: any) => {
+      const scoreDiff = getHistorialChronoScore(b) - getHistorialChronoScore(a);
+      if (scoreDiff !== 0) return scoreDiff;
+      const munA = normalizeMunicipioKey(a.municipio || a.expendio || a.cuentaData?.municipio);
+      const munB = normalizeMunicipioKey(b.municipio || b.expendio || b.cuentaData?.municipio);
+      return munA.localeCompare(munB, 'es');
+    });
+
     res.json({ success: true, data: normalized });
   } catch (err: any) {
     const localDb = loadDatabase();
@@ -8585,9 +8643,9 @@ app.get(['/api/cliente/export-excel', '/api/admin/export-excel'], requireAuthent
       : (actor.role || 'cliente');
     const actorCed = isCliente472 ? CLIENTE_472_NIT_DISPLAY : actor.cedula;
     const actorName = isCliente472
-      ? 'CLIENTE 4-72 (SERVICIOS POSTALES NACIONALES)'
+      ? CLIENTE_472_USER_DISPLAY
       : actor.name || 'Usuario';
-    const actorMuni = isCliente472 ? 'SEDE NACIONAL 4-72' : actor.municipio || 'COLOMBIA';
+    const actorMuni = isCliente472 ? CLIENTE_472_MUNICIPIO : actor.municipio || 'COLOMBIA';
     const detalleDescarga = `Descarga de Excel (${fileName}) • ${listToExport.length} expendios exportados${
       filtrosParam ? ` • Vista filtrada: ${filtrosParam}` : ' • Base consolidada completa'
     }`;

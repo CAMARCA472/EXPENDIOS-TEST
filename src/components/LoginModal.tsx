@@ -38,12 +38,15 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess, onClearN
   const trimmed = inputVal.trim().toLowerCase();
   const normalizedDigits = inputVal.replace(/\D/g, '');
   const isTextAdmin = trimmed === 'admin' || trimmed === 'administrador';
+  const isCliente472NitTyped =
+    normalizedDigits === '9000629179' || normalizedDigits === '900062917';
   const isAdminCedulaTyped =
     normalizedDigits === '1094269932' ||
     normalizedDigits === '9005042417' ||
     normalizedDigits === '900504241' ||
-    isTextAdmin ||
-    passwordStepRequired;
+    isTextAdmin;
+  const requiresAdditionalPassword =
+    isAdminCedulaTyped || isCliente472NitTyped || passwordStepRequired;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -55,9 +58,13 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess, onClearN
       return;
     }
 
-    if (isAdminCedulaTyped && !adminPassword.trim()) {
+    if (requiresAdditionalPassword && !adminPassword.trim()) {
       setPasswordStepRequired(true);
-      setErrorMsg('Por seguridad, ingresa tu contraseña adicional de Administrador.');
+      setErrorMsg(
+        isCliente472NitTyped
+          ? 'Por seguridad, ingresa tu contraseña adicional para el acceso de Cliente 4-72.'
+          : 'Por seguridad, ingresa tu contraseña adicional de Administrador.'
+      );
       setShowWhatsAppHelp(false);
       return;
     }
@@ -82,6 +89,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess, onClearN
           cedula: cleanId,
           passwordOrCedula: cleanId,
           adminPassword: adminPassword.trim(),
+          password: adminPassword.trim(),
         }),
       });
 
@@ -98,6 +106,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess, onClearN
             cedula: cleanId,
             passwordOrCedula: cleanId,
             adminPassword: adminPassword.trim(),
+            password: adminPassword.trim(),
           }),
         });
         data = await res.json().catch(() => null);
@@ -340,12 +349,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess, onClearN
                     const valTrim = e.target.value.trim().toLowerCase();
                     const isTextAdm = valTrim === 'admin' || valTrim === 'administrador';
                     const nextDigits = e.target.value.replace(/\D/g, '');
-                    if (
-                      !isTextAdm &&
-                      nextDigits !== '1094269932' &&
-                      nextDigits !== '9005042417' &&
-                      nextDigits !== '900504241'
-                    ) {
+                    const isNextSpecialId =
+                      isTextAdm ||
+                      nextDigits === '1094269932' ||
+                      nextDigits === '9005042417' ||
+                      nextDigits === '900504241' ||
+                      nextDigits === '9000629179' ||
+                      nextDigits === '900062917';
+                    if (!isNextSpecialId) {
                       setPasswordStepRequired(false);
                       setAdminPassword('');
                     }
@@ -356,25 +367,54 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLoginSuccess, onClearN
                 />
               </div>
 
-              {isAdminCedulaTyped && (
-                <div className="animate-in fade-in duration-150 space-y-1.5 p-3.5 rounded-xl bg-amber-500/5 border border-amber-500/30">
-                  <label className="flex items-center space-x-1.5 text-xs font-bold text-amber-300">
-                    <Lock className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Contraseña Adicional de Administrador</span>
+              {requiresAdditionalPassword && (
+                <div
+                  className={`animate-in fade-in duration-150 space-y-1.5 p-3.5 rounded-xl border ${
+                    isCliente472NitTyped
+                      ? 'bg-sky-500/5 border-sky-500/35'
+                      : 'bg-amber-500/5 border-amber-500/30'
+                  }`}
+                >
+                  <label
+                    className={`flex items-center space-x-1.5 text-xs font-bold ${
+                      isCliente472NitTyped ? 'text-sky-300' : 'text-amber-300'
+                    }`}
+                  >
+                    <Lock className={`w-3.5 h-3.5 ${isCliente472NitTyped ? 'text-sky-400' : 'text-amber-400'}`} />
+                    <span>
+                      {isCliente472NitTyped
+                        ? 'Contraseña Adicional — Cliente 4-72'
+                        : 'Contraseña Adicional de Administrador'}
+                    </span>
                   </label>
+                  {isCliente472NitTyped && (
+                    <p className="text-[11px] text-slate-400">
+                      Usuario de consulta: <span className="text-slate-200 font-semibold">Luis Carlos Niño</span> • Supervisor Expendios Oriente
+                    </p>
+                  )}
                   <div className="relative">
                     <input
                       type={showPassword ? 'text' : 'password'}
                       value={adminPassword}
                       onChange={(e) => setAdminPassword(e.target.value)}
-                      placeholder="Ingrese la contraseña de administrador"
-                      className="w-full bg-slate-950 border border-amber-500/40 rounded-xl pl-4 pr-10 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-400 focus:border-transparent font-mono shadow-inner"
+                      placeholder={
+                        isCliente472NitTyped
+                          ? 'Ingrese la contraseña adicional (cédula supervisor)'
+                          : 'Ingrese la contraseña de administrador'
+                      }
+                      className={`w-full bg-slate-950 rounded-xl pl-4 pr-10 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:border-transparent font-mono shadow-inner border ${
+                        isCliente472NitTyped
+                          ? 'border-sky-500/40 focus:ring-sky-400'
+                          : 'border-amber-500/40 focus:ring-amber-400'
+                      }`}
                       autoFocus
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword((prev) => !prev)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-300 cursor-pointer"
+                      className={`absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer ${
+                        isCliente472NitTyped ? 'hover:text-sky-300' : 'hover:text-amber-300'
+                      }`}
                       title={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
                     >
                       {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}

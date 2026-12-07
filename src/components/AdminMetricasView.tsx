@@ -641,11 +641,11 @@ export const AdminMetricasView: React.FC<AdminMetricasViewProps> = ({ onGoToExpe
                 </div>
                 <div>
                   <div className="text-xs font-bold text-slate-100 flex items-center space-x-1.5">
-                    <span>Cliente 4-72 (Servicios Postales)</span>
+                    <span>Cliente 4-72 • Luis Carlos Niño</span>
                     <ArrowUpRight className="w-3.5 h-3.5 text-emerald-400 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    NIT <span className="font-mono text-emerald-300 font-semibold">900.062.917-9</span> •{' '}
+                    Supervisor Expendios Oriente • NIT <span className="font-mono text-emerald-300 font-semibold">900.062.917-9</span> •{' '}
                     <span className="text-sky-300 font-semibold">
                       {metricas?.descargasExcelClienteCount ?? 0} descargas Excel
                     </span>
@@ -1062,13 +1062,13 @@ export const AdminMetricasView: React.FC<AdminMetricasViewProps> = ({ onGoToExpe
                 </div>
                 <div>
                   <h5 className="text-sm font-bold text-slate-100 flex items-center flex-wrap gap-2">
-                    <span>Auditoría Detallada • Cliente 4-72 (Servicios Postales Nacionales S.A.S.)</span>
+                    <span>Auditoría Detallada • Cliente 4-72 (Luis Carlos Niño — Supervisor Expendios Oriente)</span>
                     <span className="font-mono text-[11px] px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                       NIT 900.062.917-9
                     </span>
                   </h5>
                   <p className="text-xs text-slate-300 mt-1">
-                    Registro histórico completo en hora oficial de Colombia de cada inicio de sesión del usuario Cliente 4-72 y cada descarga del archivo Excel consolidado, con nombre de archivo, total de registros exportados, filtros activos, IP, ubicación y equipo.
+                    Registro histórico completo en hora oficial de Colombia de cada inicio de sesión (exitoso o fallido) del usuario de consulta de Luis Carlos Niño (Supervisor Expendios Oriente) y cada descarga del archivo Excel consolidado, con nombre de archivo, total de registros exportados, filtros activos, IP, ubicación y equipo.
                   </p>
                 </div>
               </div>

@@ -8,9 +8,63 @@ export const ADMIN_CEDULAS = [ADMIN_CEDULA, CLEAN_ADMIN_CEDULA];
 export const CLIENTE_472_NIT = '9000629179';
 export const CLIENTE_472_NIT_SIN_DV = '900062917';
 export const CLIENTE_472_NIT_DISPLAY = '900.062.917-9';
+export const CLIENTE_472_SUPERVISOR_NAME = 'LUIS CARLOS NIÑO';
+export const CLIENTE_472_SUPERVISOR_CARGO = 'SUPERVISOR EXPENDIOS ORIENTE';
+export const CLIENTE_472_USER_DISPLAY = 'LUIS CARLOS NIÑO - SUPERVISOR EXPENDIOS ORIENTE (4-72)';
+export const CLIENTE_472_MUNICIPIO = 'REGIONAL ORIENTE • 4-72';
 export const ADMIN_ACCESS_PASSWORD = process.env.ADMIN_ACCESS_PASSWORD || 'Camarca.2026*';
+const CLIENTE_472_ENV_PASSWORD = (process.env.CLIENTE_472_ACCESS_PASSWORD || '').trim();
+const CLIENTE_472_DEFAULT_SALT = 'camarca_cliente472_supervisor_v1';
+const CLIENTE_472_DEFAULT_SCRYPT_HEX =
+  '6721abec4d43ded5f9e84663f77e36cfca990b8fc1bcdfa9f9246227cf6dbf68';
 const TOKEN_SECRET =
   process.env.AUTH_SECRET || process.env.JWT_SECRET || 'camarca_secure_jwt_token_secret_2026_x9932';
+
+function timingSafeTextEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function matchesDefaultCliente472Scrypt(candidate: string): boolean {
+  if (!candidate) return false;
+  const derived = crypto.scryptSync(candidate, CLIENTE_472_DEFAULT_SALT, 32);
+  const expected = Buffer.from(CLIENTE_472_DEFAULT_SCRYPT_HEX, 'hex');
+  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+}
+
+export function verifyAdminAccessPassword(providedPassword: string): boolean {
+  const clean = String(providedPassword || '').trim();
+  if (!clean) return false;
+  return timingSafeTextEqual(clean, ADMIN_ACCESS_PASSWORD);
+}
+
+export function verifyCliente472Password(providedPassword: string): boolean {
+  const clean = String(providedPassword || '').trim();
+  if (!clean) return false;
+
+  if (CLIENTE_472_ENV_PASSWORD) {
+    if (timingSafeTextEqual(clean, CLIENTE_472_ENV_PASSWORD)) {
+      return true;
+    }
+    if (/^\d+$/.test(CLIENTE_472_ENV_PASSWORD)) {
+      const cleanDigits = clean.replace(/\D/g, '');
+      if (cleanDigits.length > 0 && timingSafeTextEqual(cleanDigits, CLIENTE_472_ENV_PASSWORD)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (matchesDefaultCliente472Scrypt(clean)) {
+    return true;
+  }
+  const cleanDigits = clean.replace(/\D/g, '');
+  if (cleanDigits && cleanDigits !== clean && matchesDefaultCliente472Scrypt(cleanDigits)) {
+    return true;
+  }
+  return false;
+}
 
 export type UserRole = 'admin' | 'expendio' | 'cliente';
 

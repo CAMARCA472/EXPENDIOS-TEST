@@ -362,6 +362,9 @@ export const ClientePanel: React.FC<ClientePanelProps> = ({ session, theme = 'li
           <h2 className={`text-2xl font-black tracking-tight ${isLight ? 'text-slate-900' : 'text-slate-100'}`}>
             Consolidado Regional de Expendios 4-72
           </h2>
+          <p className={`text-xs mt-1 font-medium ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+            Usuario de Consulta: <span className={isLight ? 'text-slate-900 font-bold' : 'text-sky-300 font-bold'}>Luis Carlos Niño</span> • Supervisor Expendios Oriente
+          </p>
         </div>
 
         <div className="flex items-center space-x-2 sm:space-x-3 flex-wrap">

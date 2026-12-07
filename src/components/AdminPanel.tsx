@@ -1971,72 +1971,114 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
     return Array.from(typesSet);
   }, [historial]);
 
-  // Filtered Historial with robust Month, Year, Type, and Search query matching
+  const getHistorialPeriodSortKey = (item: HistorialItem): number => {
+    const mesesOrden = [
+      'ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO',
+      'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE',
+    ];
+    const rawText = `${item.mes || ''} ${item.anio || ''} ${item.periodo || ''} ${item.cuentaData?.periodo || ''}`
+      .toUpperCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+    let monthNum = 0;
+    for (let i = 0; i < mesesOrden.length; i++) {
+      if (rawText.includes(mesesOrden[i])) {
+        monthNum = i + 1;
+        break;
+      }
+    }
+
+    const yearMatch = rawText.match(/20\d\d/);
+    let yearNum = yearMatch ? Number(yearMatch[0]) : 0;
+
+    if (!monthNum || !yearNum) {
+      const fechaMatch = String(item.fecha || item.cuentaData?.fechaEmision || '').match(/^(\d{4})-(\d{2})/);
+      if (fechaMatch) {
+        if (!yearNum) yearNum = Number(fechaMatch[1]);
+        if (!monthNum) monthNum = Number(fechaMatch[2]);
+      }
+    }
+
+    return (yearNum || 2026) * 100 + monthNum;
+  };
+
+  // Filtered & Chronologically Sorted Historial (latest period first -> oldest period at bottom, e.g. Octubre -> Enero)
   const historialFiltrado = React.useMemo(() => {
-    return historial.filter((item) => {
-      const tipo = (item.tipo || '').trim();
-      // Excluir registros que no son cuentas de cobro (actualizaciones de perfil o archivos escaneados)
-      if (
-        tipo === 'Actualización' ||
-        tipo === 'Actualización Maestro' ||
-        tipo === 'Cuenta de Cobro Firmada' ||
-        tipo === 'Actualización de Perfil'
-      ) {
-        return false;
-      }
-
-      const fullText = `${item.periodo || ''} ${item.fecha || ''} ${item.cuentaData?.periodo || ''} ${item.cuentaData?.fechaEmision || ''}`.toUpperCase();
-
-      // Month matching
-      if (filtroMes) {
-        const selectedMesObj = MESES_OPCIONES.find((m) => m.value === filtroMes);
-        const mesName = filtroMes.toUpperCase();
-        const mesNum = selectedMesObj?.num;
-
-        const hasMesName = fullText.includes(mesName);
-        const hasMesNum = mesNum && (
-          fullText.includes(`-${mesNum}-`) ||
-          fullText.includes(`/${mesNum}/`) ||
-          fullText.includes(`-${mesNum}`) ||
-          fullText.includes(`/${mesNum}`) ||
-          (item.fecha && item.fecha.split('-')[1] === mesNum)
-        );
-
-        if (!hasMesName && !hasMesNum) return false;
-      }
-
-      // Year matching
-      if (filtroAnio) {
-        if (!fullText.includes(filtroAnio)) {
+    return historial
+      .filter((item) => {
+        const tipo = (item.tipo || '').trim();
+        // Excluir registros que no son cuentas de cobro (actualizaciones de perfil o archivos escaneados)
+        if (
+          tipo === 'Actualización' ||
+          tipo === 'Actualización Maestro' ||
+          tipo === 'Cuenta de Cobro Firmada' ||
+          tipo === 'Actualización de Perfil'
+        ) {
           return false;
         }
-      }
 
-      // Record Type matching
-      if (filtroTipo) {
-        if ((item.tipo || '').toLowerCase() !== filtroTipo.toLowerCase()) {
-          return false;
+        const fullText = `${item.periodo || ''} ${item.fecha || ''} ${item.cuentaData?.periodo || ''} ${item.cuentaData?.fechaEmision || ''}`.toUpperCase();
+
+        // Month matching
+        if (filtroMes) {
+          const selectedMesObj = MESES_OPCIONES.find((m) => m.value === filtroMes);
+          const mesName = filtroMes.toUpperCase();
+          const mesNum = selectedMesObj?.num;
+
+          const hasMesName = fullText.includes(mesName);
+          const hasMesNum = mesNum && (
+            fullText.includes(`-${mesNum}-`) ||
+            fullText.includes(`/${mesNum}/`) ||
+            fullText.includes(`-${mesNum}`) ||
+            fullText.includes(`/${mesNum}`) ||
+            (item.fecha && item.fecha.split('-')[1] === mesNum)
+          );
+
+          if (!hasMesName && !hasMesNum) return false;
         }
-      }
 
-      // Search term matching
-      if (filtroSearch.trim()) {
-        const term = filtroSearch.toLowerCase();
-        const matchSearch =
-          (item.encargado || '').toLowerCase().includes(term) ||
-          (item.expendio || '').toLowerCase().includes(term) ||
-          (item.cedula || '').includes(term) ||
-          (item.periodo || '').toLowerCase().includes(term) ||
-          (item.tipo || '').toLowerCase().includes(term) ||
-          (item.detalles || '').toLowerCase().includes(term) ||
-          (item.cuentaData?.municipio || '').toLowerCase().includes(term) ||
-          (item.cuentaData?.centroOperativo || '').toLowerCase().includes(term);
+        // Year matching
+        if (filtroAnio) {
+          if (!fullText.includes(filtroAnio)) {
+            return false;
+          }
+        }
 
-        if (!matchSearch) return false;
-      }
+        // Record Type matching
+        if (filtroTipo) {
+          if ((item.tipo || '').toLowerCase() !== filtroTipo.toLowerCase()) {
+            return false;
+          }
+        }
 
-      return true;
-    });
+        // Search term matching
+        if (filtroSearch.trim()) {
+          const term = filtroSearch.toLowerCase();
+          const matchSearch =
+            (item.encargado || '').toLowerCase().includes(term) ||
+            (item.expendio || '').toLowerCase().includes(term) ||
+            (item.cedula || '').includes(term) ||
+            (item.periodo || '').toLowerCase().includes(term) ||
+            (item.tipo || '').toLowerCase().includes(term) ||
+            (item.detalles || '').toLowerCase().includes(term) ||
+            (item.cuentaData?.municipio || '').toLowerCase().includes(term) ||
+            (item.cuentaData?.centroOperativo || '').toLowerCase().includes(term);
+
+          if (!matchSearch) return false;
+        }
+
+        return true;
+      })
+      .sort((a, b) => {
+        const periodDiff = getHistorialPeriodSortKey(b) - getHistorialPeriodSortKey(a);
+        if (periodDiff !== 0) return periodDiff;
+        const munA = (a.municipio || a.expendio || a.cuentaData?.municipio || '').toUpperCase();
+        const munB = (b.municipio || b.expendio || b.cuentaData?.municipio || '').toUpperCase();
+        const munDiff = munA.localeCompare(munB, 'es');
+        if (munDiff !== 0) return munDiff;
+        return String(b.fecha || '').localeCompare(String(a.fecha || ''));
+      });
   }, [historial, filtroMes, filtroAnio, filtroTipo, filtroSearch]);
 
   return (
