@@ -193,11 +193,16 @@ export const ExpendioHeaderCard: React.FC<ExpendioHeaderCardProps> = ({
             <span>Celular / Contacto</span>
           </div>
           <div
-            className={`px-4 py-2 sm:col-span-2 font-mono tabular-nums font-black text-base flex items-center ${
+            className={`px-4 py-2 sm:col-span-2 font-mono tabular-nums font-black text-base flex items-center flex-wrap gap-x-3 gap-y-0.5 ${
               isLight ? 'text-slate-950' : 'text-slate-200'
             }`}
           >
-            {expendio.telefonoPunto || 'Teléfono no registrado'}
+            <span>{expendio.telefonoPunto || 'Teléfono no registrado'}</span>
+            {expendio.telefonoAdicional && (
+              <span className={`text-xs font-bold ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                · Adicional: {expendio.telefonoAdicional}
+              </span>
+            )}
           </div>
         </div>
 

@@ -1,5 +1,6 @@
 import React from 'react';
 import { User, ShieldCheck, AlertCircle, CheckCircle2, CreditCard, X, Sparkles, ArrowRight } from 'lucide-react';
+import { sanitizeMobileInput } from '../utils/phoneValidation';
 
 interface ExpendioFirstLoginModalProps {
   isOpen: boolean;
@@ -11,6 +12,8 @@ interface ExpendioFirstLoginModalProps {
   setDireccionPunto: (val: string) => void;
   telefonoPunto: string;
   setTelefonoPunto: (val: string) => void;
+  telefonoAdicional: string;
+  setTelefonoAdicional: (val: string) => void;
   cuentaBancaria: string;
   setCuentaBancaria: (val: string) => void;
   tipoBanco: string;
@@ -40,6 +43,8 @@ export const ExpendioFirstLoginModal: React.FC<ExpendioFirstLoginModalProps> = (
   setDireccionPunto,
   telefonoPunto,
   setTelefonoPunto,
+  telefonoAdicional,
+  setTelefonoAdicional,
   cuentaBancaria,
   setCuentaBancaria,
   tipoBanco,
@@ -142,30 +147,58 @@ export const ExpendioFirstLoginModal: React.FC<ExpendioFirstLoginModalProps> = (
             />
           </div>
 
+          <div>
+            <label className="block font-bold text-slate-700 mb-1 tracking-wider uppercase">
+              CÉDULA DE CIUDADANÍA (DATO MAESTRO)
+            </label>
+            <div className="w-full bg-slate-100 border-2 border-slate-300 rounded-xl px-3.5 py-2.5 text-slate-800 font-mono font-bold uppercase flex items-center justify-between select-none">
+              <span>{cedulaInput || 'CÉDULA REGISTRADA'}</span>
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300">
+                INMUTABLE
+              </span>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
-              <label className="block font-bold text-slate-700 mb-1 tracking-wider uppercase">
-                CÉDULA DE CIUDADANÍA (DATO MAESTRO)
-              </label>
-              <div className="w-full bg-slate-100 border-2 border-slate-300 rounded-xl px-3.5 py-2.5 text-slate-800 font-mono font-bold uppercase flex items-center justify-between select-none">
-                <span>{cedulaInput || 'CÉDULA REGISTRADA'}</span>
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300">
-                  INMUTABLE
+              <label className="flex items-center justify-between font-bold text-slate-700 mb-1 tracking-wider uppercase">
+                <span>
+                  CELULAR DE CONTACTO <span className="text-red-500">*</span>
                 </span>
-              </div>
+                <span className={`font-mono text-[10px] ${telefonoPunto.length === 10 ? 'text-emerald-600' : 'text-amber-600'}`}>
+                  {telefonoPunto.length}/10
+                </span>
+              </label>
+              <input
+                type="tel"
+                inputMode="numeric"
+                maxLength={10}
+                pattern="[0-9]{10}"
+                title="Ingresa exactamente 10 dígitos numéricos (solo números)"
+                value={telefonoPunto}
+                onChange={(e) => setTelefonoPunto(sanitizeMobileInput(e.target.value))}
+                className="w-full bg-slate-50 border-2 border-slate-300 focus:border-amber-500 rounded-xl px-3.5 py-2.5 text-slate-900 font-mono tabular-nums font-bold focus:outline-none focus:bg-white"
+                placeholder="EJ: 3101234567 (10 DÍGITOS)"
+                required
+              />
             </div>
 
             <div>
-              <label className="block font-bold text-slate-700 mb-1 tracking-wider uppercase">
-                CELULAR / TELÉFONO DE CONTACTO <span className="text-red-500">*</span>
+              <label className="flex items-center justify-between font-bold text-slate-700 mb-1 tracking-wider uppercase">
+                <span>CELULAR ADICIONAL</span>
+                <span className="text-[10px] text-slate-400 font-normal">
+                  {telefonoAdicional.length > 0 ? `${telefonoAdicional.length}/10` : 'OPCIONAL'}
+                </span>
               </label>
               <input
-                type="text"
-                value={telefonoPunto}
-                onChange={(e) => setTelefonoPunto(e.target.value.toUpperCase())}
-                className="w-full bg-slate-50 border-2 border-slate-300 focus:border-amber-500 rounded-xl px-3.5 py-2.5 text-slate-900 font-mono font-bold uppercase focus:outline-none focus:bg-white"
-                placeholder="NÚMERO CELULAR..."
-                required
+                type="tel"
+                inputMode="numeric"
+                maxLength={10}
+                title="Opcional: si lo diligencias, ingresa exactamente 10 dígitos numéricos"
+                value={telefonoAdicional}
+                onChange={(e) => setTelefonoAdicional(sanitizeMobileInput(e.target.value))}
+                className="w-full bg-slate-50 border-2 border-slate-300 focus:border-amber-500 rounded-xl px-3.5 py-2.5 text-slate-900 font-mono tabular-nums font-bold focus:outline-none focus:bg-white"
+                placeholder="EJ: 3001234567 (OPCIONAL)"
               />
             </div>
           </div>

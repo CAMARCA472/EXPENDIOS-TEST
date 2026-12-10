@@ -8,6 +8,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { ExpendioData } from '../types';
+import { sanitizeMobileInput } from '../utils/phoneValidation';
 
 interface ExpendioDataUpdateModuleProps {
   expendio: ExpendioData;
@@ -17,6 +18,8 @@ interface ExpendioDataUpdateModuleProps {
   setCedulaInput: (val: string) => void;
   telefonoPunto: string;
   setTelefonoPunto: (val: string) => void;
+  telefonoAdicional: string;
+  setTelefonoAdicional: (val: string) => void;
   direccionPunto: string;
   setDireccionPunto: (val: string) => void;
   cuentaBancaria: string;
@@ -47,6 +50,8 @@ export const ExpendioDataUpdateModule: React.FC<ExpendioDataUpdateModuleProps> =
   setEncargado,
   telefonoPunto,
   setTelefonoPunto,
+  telefonoAdicional,
+  setTelefonoAdicional,
   direccionPunto,
   setDireccionPunto,
   cuentaBancaria,
@@ -144,41 +149,57 @@ export const ExpendioDataUpdateModule: React.FC<ExpendioDataUpdateModuleProps> =
             />
           </div>
 
-          {/* Cédula y Celular */}
+          {/* Cédula (Fijo) */}
+          <div>
+            <label
+              className={`block text-sm font-black mb-1.5 ${
+                isLight ? 'text-slate-950' : 'text-slate-200'
+              }`}
+            >
+              2. Número de Cédula (Fijo):
+            </label>
+            <div
+              className={`w-full min-h-[48px] text-base border-2 rounded-xl px-4 py-2.5 font-mono tabular-nums font-black uppercase flex items-center justify-between ${
+                isLight
+                  ? 'bg-slate-100 border-slate-300 text-slate-800 select-none'
+                  : 'bg-slate-900 border-slate-800 text-slate-300 select-none'
+              }`}
+            >
+              <span>{expendio.cedula || 'NO ASIGNADA'}</span>
+              <span className="text-xs font-bold text-slate-500">Verificada</span>
+            </div>
+          </div>
+
+          {/* Celular Principal (10 dígitos, solo números) y Celular Adicional (Opcional) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label
-                className={`block text-sm font-black mb-1.5 ${
+                className={`flex items-center justify-between text-sm font-black mb-1.5 ${
                   isLight ? 'text-slate-950' : 'text-slate-200'
                 }`}
               >
-                2. Número de Cédula (Fijo):
-              </label>
-              <div
-                className={`w-full min-h-[48px] text-base border-2 rounded-xl px-4 py-2.5 font-mono tabular-nums font-black uppercase flex items-center justify-between ${
-                  isLight
-                    ? 'bg-slate-100 border-slate-300 text-slate-800 select-none'
-                    : 'bg-slate-900 border-slate-800 text-slate-300 select-none'
-                }`}
-              >
-                <span>{expendio.cedula || 'NO ASIGNADA'}</span>
-                <span className="text-xs font-bold text-slate-500">Verificada</span>
-              </div>
-            </div>
-
-            <div>
-              <label
-                className={`block text-sm font-black mb-1.5 ${
-                  isLight ? 'text-slate-950' : 'text-slate-200'
-                }`}
-              >
-                3. Número de Celular:
+                <span>
+                  3. Número de Celular: <span className="text-red-600">*</span>
+                </span>
+                <span
+                  className={`text-xs font-mono font-bold ${
+                    telefonoPunto.length === 10
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {telefonoPunto.length}/10 dígitos
+                </span>
               </label>
               <input
                 type="tel"
+                inputMode="numeric"
+                maxLength={10}
+                pattern="[0-9]{10}"
+                title="Ingresa exactamente 10 dígitos numéricos (solo números)"
                 value={telefonoPunto}
-                onChange={(e) => setTelefonoPunto(e.target.value.toUpperCase())}
-                className={`w-full min-h-[48px] text-base border-2 rounded-xl px-4 py-2.5 font-mono tabular-nums font-black uppercase focus:outline-none ${
+                onChange={(e) => setTelefonoPunto(sanitizeMobileInput(e.target.value))}
+                className={`w-full min-h-[48px] text-base border-2 rounded-xl px-4 py-2.5 font-mono tabular-nums font-black focus:outline-none ${
                   isLight
                     ? 'bg-white border-slate-300 text-slate-950 focus:border-amber-500'
                     : 'bg-slate-950 border-slate-700 text-slate-100 focus:border-amber-500'
@@ -186,6 +207,39 @@ export const ExpendioDataUpdateModule: React.FC<ExpendioDataUpdateModuleProps> =
                 placeholder="EJ: 3174780634"
                 required
               />
+              <p className={`text-[11px] mt-1 font-semibold ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                Solo números, exactamente 10 dígitos.
+              </p>
+            </div>
+
+            <div>
+              <label
+                className={`flex items-center justify-between text-sm font-black mb-1.5 ${
+                  isLight ? 'text-slate-950' : 'text-slate-200'
+                }`}
+              >
+                <span>Celular Adicional:</span>
+                <span className={`text-xs font-bold ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                  {telefonoAdicional.length > 0 ? `${telefonoAdicional.length}/10` : 'Opcional'}
+                </span>
+              </label>
+              <input
+                type="tel"
+                inputMode="numeric"
+                maxLength={10}
+                title="Opcional: si lo diligencias, ingresa exactamente 10 dígitos numéricos"
+                value={telefonoAdicional}
+                onChange={(e) => setTelefonoAdicional(sanitizeMobileInput(e.target.value))}
+                className={`w-full min-h-[48px] text-base border-2 rounded-xl px-4 py-2.5 font-mono tabular-nums font-black focus:outline-none ${
+                  isLight
+                    ? 'bg-white border-slate-300 text-slate-950 focus:border-amber-500'
+                    : 'bg-slate-950 border-slate-700 text-slate-100 focus:border-amber-500'
+                }`}
+                placeholder="EJ: 3001234567 (OPCIONAL)"
+              />
+              <p className={`text-[11px] mt-1 font-semibold ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                Contacto alterno opcional (10 dígitos).
+              </p>
             </div>
           </div>
 
@@ -369,8 +423,18 @@ export const ExpendioDataUpdateModule: React.FC<ExpendioDataUpdateModuleProps> =
         </form>
 
         {msgForm1 && (
-          <div className="p-4 bg-emerald-50 border-2 border-emerald-400 text-emerald-950 rounded-xl text-sm flex items-start space-x-2.5 font-bold">
-            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+          <div
+            className={`p-4 border-2 rounded-xl text-sm flex items-start space-x-2.5 font-bold ${
+              msgForm1.startsWith('⚠️') || msgForm1.toLowerCase().includes('error') || msgForm1.toLowerCase().includes('debe tener')
+                ? 'bg-red-50 border-red-400 text-red-900'
+                : 'bg-emerald-50 border-emerald-400 text-emerald-950'
+            }`}
+          >
+            {msgForm1.startsWith('⚠️') || msgForm1.toLowerCase().includes('error') || msgForm1.toLowerCase().includes('debe tener') ? (
+              <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+            )}
             <span>{msgForm1}</span>
           </div>
         )}

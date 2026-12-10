@@ -5,6 +5,7 @@ import {
   CANONICAL_CENTROS_OPERATIVOS,
   CANONICAL_CENTROS_ACOPIO,
 } from '../utils/centroOperativoAcopioHelper';
+import { sanitizeMobileInput, isValidMobile10 } from '../utils/phoneValidation';
 
 interface ExpendioEditorModalProps {
   expendio?: ExpendioData | null;
@@ -28,7 +29,8 @@ export const ExpendioEditorModal: React.FC<ExpendioEditorModalProps> = ({
     encargado: expendio?.encargado || '',
     cedula: expendio?.cedula || '',
     direccionPunto: expendio?.direccionPunto || '',
-    telefonoPunto: expendio?.telefonoPunto || '',
+    telefonoPunto: sanitizeMobileInput(expendio?.telefonoPunto || ''),
+    telefonoAdicional: sanitizeMobileInput(expendio?.telefonoAdicional || ''),
     cuentaBancaria: expendio?.cuentaBancaria || '',
     banco: expendio?.banco || 'NEQUI',
     usuarioSipost: expendio?.usuarioSipost || '',
@@ -123,6 +125,18 @@ export const ExpendioEditorModal: React.FC<ExpendioEditorModalProps> = ({
       return;
     }
 
+    const finalTelefono = sanitizeMobileInput(formData.telefonoPunto || '');
+    const finalTelefonoAdicional = sanitizeMobileInput(formData.telefonoAdicional || '');
+
+    if (finalTelefono.length > 0 && !isValidMobile10(finalTelefono)) {
+      setErrorMsg('El Teléfono Móvil debe contener exactamente 10 dígitos numéricos (solo números).');
+      return;
+    }
+    if (finalTelefonoAdicional.length > 0 && !isValidMobile10(finalTelefonoAdicional)) {
+      setErrorMsg('El Celular de Contacto Adicional (opcional) debe contener exactamente 10 dígitos numéricos o dejarse vacío.');
+      return;
+    }
+
     setSaving(true);
     setValidatingState(true);
     setErrorMsg('');
@@ -176,7 +190,9 @@ export const ExpendioEditorModal: React.FC<ExpendioEditorModalProps> = ({
         encargado: finalEncargado,
         cedula: finalCedula,
         direccion: String(formData.direccionPunto || '').trim(),
-        telefono: String(formData.telefonoPunto || '').trim(),
+        telefonoPunto: finalTelefono,
+        telefono: finalTelefono,
+        telefonoAdicional: finalTelefonoAdicional,
       };
       // No enviar cadenas vacías en campos de fotos desde este editor de datos
       for (const k of ['letreroUrl', 'basculaUrl', 'mataselloUrl', 'computadorUrl', 'fotoAvisoUrl', 'fotoPanoramicaUrl', 'fotoMataselloUrl', 'fotoBasculaUrl', 'fotoContratistaUrl', 'fotoHorarioUrl', 'fotoTarifasUrl'] as const) {
@@ -365,7 +381,7 @@ export const ExpendioEditorModal: React.FC<ExpendioEditorModalProps> = ({
                 />
               </div>
 
-              <div>
+              <div className="sm:col-span-2">
                 <label className="block text-[11px] font-semibold text-slate-300 mb-1">
                   Dirección del Punto
                 </label>
@@ -379,15 +395,58 @@ export const ExpendioEditorModal: React.FC<ExpendioEditorModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                  Teléfono Móvil
+                <label className="flex items-center justify-between text-[11px] font-semibold text-slate-300 mb-1">
+                  <span>Teléfono Móvil</span>
+                  <span
+                    className={`text-[10px] font-mono ${
+                      (formData.telefonoPunto || '').length === 10
+                        ? 'text-emerald-400'
+                        : (formData.telefonoPunto || '').length > 0
+                        ? 'text-amber-400'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {(formData.telefonoPunto || '').length}/10 dígitos
+                  </span>
                 </label>
                 <input
-                  type="text"
+                  type="tel"
+                  inputMode="numeric"
+                  maxLength={10}
+                  pattern="[0-9]{10}"
                   value={formData.telefonoPunto || ''}
-                  onChange={(e) => handleChange('telefonoPunto', e.target.value)}
-                  placeholder="Ej: 3101234567"
-                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono"
+                  onChange={(e) => handleChange('telefonoPunto', sanitizeMobileInput(e.target.value))}
+                  placeholder="Ej: 3101234567 (10 dígitos)"
+                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label className="flex items-center justify-between text-[11px] font-semibold text-slate-300 mb-1">
+                  <span>
+                    Celular de Contacto Adicional{' '}
+                    <span className="text-slate-400 font-normal">(Opcional)</span>
+                  </span>
+                  {(formData.telefonoAdicional || '').length > 0 && (
+                    <span
+                      className={`text-[10px] font-mono ${
+                        (formData.telefonoAdicional || '').length === 10
+                          ? 'text-emerald-400'
+                          : 'text-amber-400'
+                      }`}
+                    >
+                      {(formData.telefonoAdicional || '').length}/10 dígitos
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="tel"
+                  inputMode="numeric"
+                  maxLength={10}
+                  value={formData.telefonoAdicional || ''}
+                  onChange={(e) => handleChange('telefonoAdicional', sanitizeMobileInput(e.target.value))}
+                  placeholder="Ej: 3001234567 (Opcional)"
+                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 font-mono tabular-nums"
                 />
               </div>
 

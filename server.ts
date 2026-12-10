@@ -3228,10 +3228,55 @@ app.get('/api/admin/database/validate-state', (req, res) => {
   }
 });
 
+function validateMobileNumberField(
+  rawValue: unknown,
+  opts: { required?: boolean; label: string }
+): { ok: boolean; value: string; message?: string } {
+  const trimmed = String(rawValue ?? '').trim();
+  if (!trimmed) {
+    if (opts.required) {
+      return {
+        ok: false,
+        value: '',
+        message: `El ${opts.label} es obligatorio y debe tener exactamente 10 dígitos numéricos.`,
+      };
+    }
+    return { ok: true, value: '' };
+  }
+  if (!/^\d{10}$/.test(trimmed)) {
+    return {
+      ok: false,
+      value: trimmed,
+      message: `El ${opts.label} debe contener exactamente 10 dígitos numéricos (solo números).`,
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
 // 1B. Admin: Update an expendio
 app.put('/api/admin/expendios/:id', async (req, res) => {
   const { id } = req.params;
   const updateData: Partial<ExpendioData> & { _explicitPhotoDelete?: boolean } = { ...req.body };
+
+  if (updateData.telefonoPunto !== undefined || (updateData as any).telefono !== undefined) {
+    const rawTel = updateData.telefonoPunto !== undefined ? updateData.telefonoPunto : (updateData as any).telefono;
+    const telCheck = validateMobileNumberField(rawTel, { required: false, label: 'Teléfono Móvil' });
+    if (!telCheck.ok) {
+      return res.status(400).json({ success: false, message: telCheck.message });
+    }
+    updateData.telefonoPunto = telCheck.value;
+    (updateData as any).telefono = telCheck.value;
+  }
+  if (updateData.telefonoAdicional !== undefined) {
+    const telAdicCheck = validateMobileNumberField(updateData.telefonoAdicional, {
+      required: false,
+      label: 'Celular de Contacto Adicional',
+    });
+    if (!telAdicCheck.ok) {
+      return res.status(400).json({ success: false, message: telAdicCheck.message });
+    }
+    updateData.telefonoAdicional = telAdicCheck.value;
+  }
 
   // Validar estado e integridad de la base de datos local ANTES de iniciar el proceso de guardado
   let preSaveStateReport;
@@ -3407,6 +3452,11 @@ app.put('/api/admin/expendios/:id', async (req, res) => {
           ? String((updateData as any).telefono).trim()
           : current.telefonoPunto || (current as any).telefono || '';
 
+      const nextTelefonoAdicional =
+        updateData.telefonoAdicional !== undefined
+          ? String(updateData.telefonoAdicional).trim()
+          : current.telefonoAdicional || '';
+
       // Merge seguro preservando campos existentes y garantizando ID inmutable
       const nextExp: any = {
         ...current,
@@ -3432,6 +3482,7 @@ app.put('/api/admin/expendios/:id', async (req, res) => {
         direccion: nextDireccion,
         telefonoPunto: nextTelefono,
         telefono: nextTelefono,
+        telefonoAdicional: nextTelefonoAdicional,
         correoElectronico:
           updateData.correoElectronico !== undefined
             ? String(updateData.correoElectronico).trim()
@@ -3560,6 +3611,18 @@ app.post('/api/admin/expendios', async (req, res) => {
     return res.status(400).json({ success: false, message: 'La Localidad/Municipio, Cédula y Encargado son obligatorios.' });
   }
 
+  const telCheck = validateMobileNumberField(newExp.telefonoPunto, { required: false, label: 'Teléfono Móvil' });
+  if (!telCheck.ok) {
+    return res.status(400).json({ success: false, message: telCheck.message });
+  }
+  const telAdicCheck = validateMobileNumberField(newExp.telefonoAdicional, {
+    required: false,
+    label: 'Celular de Contacto Adicional',
+  });
+  if (!telAdicCheck.ok) {
+    return res.status(400).json({ success: false, message: telAdicCheck.message });
+  }
+
   let preSaveStateReport;
   try {
     preSaveStateReport = verifyLocalDatabaseStateBeforeSave();
@@ -3587,7 +3650,8 @@ app.post('/api/admin/expendios', async (req, res) => {
     encargado: newExp.encargado,
     cedula: newExp.cedula.trim(),
     direccionPunto: newExp.direccionPunto || 'SEDE PRINCIPAL',
-    telefonoPunto: newExp.telefonoPunto || '',
+    telefonoPunto: telCheck.value,
+    telefonoAdicional: telAdicCheck.value,
     usuarioSipost: newExp.usuarioSipost || 'NO ASIGNADO',
     internet: newExp.internet || 'SI',
     nit: newExp.nit || '900062917',
@@ -4898,12 +4962,32 @@ app.post('/api/expendio/update', requireExpendio, async (req: AuthRequest, res) 
     cedula,
     direccionPunto,
     telefonoPunto,
+    telefonoAdicional,
     correoElectronico,
     encargado,
     cuentaBancaria,
     banco,
     primeraVezActualizado,
   } = req.body;
+
+  if (telefonoPunto !== undefined) {
+    const telCheck = validateMobileNumberField(telefonoPunto, {
+      required: true,
+      label: 'Número de Celular principal',
+    });
+    if (!telCheck.ok) {
+      return res.status(400).json({ success: false, message: telCheck.message });
+    }
+  }
+  if (telefonoAdicional !== undefined) {
+    const telAdicCheck = validateMobileNumberField(telefonoAdicional, {
+      required: false,
+      label: 'Celular de Contacto Adicional',
+    });
+    if (!telAdicCheck.ok) {
+      return res.status(400).json({ success: false, message: telAdicCheck.message });
+    }
+  }
 
   try {
     const updatedExp = await mutateDatabase(async (db) => {
@@ -4921,7 +5005,11 @@ app.post('/api/expendio/update', requireExpendio, async (req: AuthRequest, res) 
       // La cédula registrada en BD (current.cedula) es la única autoridad y nunca puede ser modificada por el expendio.
       const immutableCedula = current.cedula;
       const cleanDireccion = direccionPunto ? String(direccionPunto).trim().toUpperCase() : (current.direccionPunto || current.direccion || '');
-      const cleanTelefono = telefonoPunto ? String(telefonoPunto).trim().toUpperCase() : (current.telefonoPunto || current.telefono || '');
+      const cleanTelefono = telefonoPunto !== undefined ? String(telefonoPunto).trim() : (current.telefonoPunto || current.telefono || '');
+      const cleanTelefonoAdicional =
+        telefonoAdicional !== undefined
+          ? String(telefonoAdicional).trim()
+          : (current.telefonoAdicional || '');
       const cleanCuenta = cuentaBancaria !== undefined ? String(cuentaBancaria).trim().toUpperCase() : (current.cuentaBancaria || '');
       const cleanBanco = banco ? String(banco).trim().toUpperCase() : (current.banco || 'NEQUI');
       const cleanCorreo = correoElectronico ? String(correoElectronico).trim().toUpperCase() : (current.correoElectronico || '');
@@ -4943,6 +5031,7 @@ app.post('/api/expendio/update', requireExpendio, async (req: AuthRequest, res) 
         direccionPunto: cleanDireccion,
         telefono: cleanTelefono,
         telefonoPunto: cleanTelefono,
+        telefonoAdicional: cleanTelefonoAdicional,
         cuentaBancaria: cleanCuenta,
         banco: cleanBanco,
         correoElectronico: cleanCorreo,
@@ -8606,6 +8695,7 @@ app.get(['/api/cliente/export-excel', '/api/admin/export-excel'], requireAuthent
       CEDULA: e.cedula || '',
       'DIRECCION PUNTO': e.direccionPunto || '',
       'TELEFONO PUNTO': e.telefonoPunto || '',
+      'CELULAR ADICIONAL': e.telefonoAdicional || '',
       LETRERO: e.tieneAviso === 'NO' ? 'NO' : (e.tieneAviso === 'SI' || e.letreroUrl || e.fotoAvisoUrl) ? 'SI' : 'NO',
       BASCULA: e.tieneBascula === 'NO' ? 'NO' : (e.tieneBascula === 'SI' || e.basculaUrl || e.fotoBasculaUrl) ? 'SI' : 'NO',
       MATASELLO: e.tieneMatasello === 'NO' ? 'NO' : (e.tieneMatasello === 'SI' || e.mataselloUrl || e.fotoMataselloUrl) ? 'SI' : 'NO',
@@ -8869,6 +8959,7 @@ app.get(
         'NOMBRE CONTRATISTA': e.encargado || '',
         CEDULA: e.cedula || '',
         CELULAR: e.telefonoPunto || '',
+        'CELULAR ADICIONAL': e.telefonoAdicional || '',
         DIRECCION: e.direccionPunto || '',
         'ULTIMA ACTUALIZACION': fechaUltimaAct,
         'ESTADO DE LAS FOTOS': estadoFotos,

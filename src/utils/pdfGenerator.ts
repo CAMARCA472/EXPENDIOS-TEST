@@ -7,6 +7,11 @@ import { isRealPhoto } from './photoValidation';
 import { generateNoDisponibleSvg } from '../lib/noDisponibleSvg';
 import { calcularMultiploSuperior50 } from './billingMath';
 import camarcaLogoAsset from '../assets/camarca-logo.png';
+import {
+  CANONICAL_CENTROS_OPERATIVOS,
+  MUNICIPIO_CENTROS_MAP,
+  ACOPIO_TO_OPERATIVO_MAP,
+} from './centroOperativoAcopioHelper';
 
 function extractMesAno(periodoStr: string) {
   const clean = (periodoStr || '').toUpperCase();
@@ -775,7 +780,16 @@ async function renderExpendioPageOnPDF(pdf: jsPDF, exp: ExpendioData, isFirst: b
   pdf.text((exp.direccionPunto || 'SEDE PRINCIPAL').substring(0, 35).toUpperCase(), 44, metaY + 9.8);
 
   pdf.text(exp.cedula || 'N/A', 124, metaY + 4.2);
-  pdf.text(exp.telefonoPunto || 'N/A', 120, metaY + 9.8);
+  const telDisplay = exp.telefonoAdicional
+    ? `${exp.telefonoPunto || 'N/A'} / ${exp.telefonoAdicional}`
+    : exp.telefonoPunto || 'N/A';
+  if (exp.telefonoAdicional) {
+    pdf.setFontSize(6.2);
+  }
+  pdf.text(telDisplay, 120, metaY + 9.8);
+  if (exp.telefonoAdicional) {
+    pdf.setFontSize(7);
+  }
 
   pdf.text(exp.usuarioSipost || 'NO REGISTRADO', 178, metaY + 4.2);
   pdf.text(new Date().toLocaleDateString('es-CO'), 178, metaY + 9.8);
@@ -913,6 +927,89 @@ function drawPlaceholder(
   }
 }
 
+const CENTRO_OPERATIVO_PRIORITY: Record<string, number> = {
+  'PO.ARAUCA': 0,
+  'PO.BUCARAMANGA': 1,
+  'PO.CUCUTA': 2,
+  'PO.SAN GIL': 3,
+  'PO.VALLEDUPAR': 4,
+};
+
+function resolveCentroOperativoForSort(exp: ExpendioData): { rank: number; label: string } {
+  const raw = String(exp.centroOperativo || '').trim();
+  const cleanRaw = raw
+    .toUpperCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Z0-9]/g, '');
+
+  const matchCanonical = (clean: string): string | null => {
+    if (!clean) return null;
+    if (clean.includes('ARAUCA')) return 'PO.ARAUCA';
+    if (clean.includes('BUCARAMANGA') || clean.includes('BGA')) return 'PO.BUCARAMANGA';
+    if (clean.includes('CUCUTA')) return 'PO.CUCUTA';
+    if (clean.includes('SANGIL') || (clean.includes('SAN') && clean.includes('GIL'))) return 'PO.SAN GIL';
+    if (clean.includes('VALLEDUPAR')) return 'PO.VALLEDUPAR';
+    return null;
+  };
+
+  let canonical = matchCanonical(cleanRaw);
+
+  if (!canonical) {
+    const muniKey = String(exp.municipio || exp.localidad || '')
+      .trim()
+      .toUpperCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    if (muniKey && MUNICIPIO_CENTROS_MAP[muniKey]) {
+      canonical = MUNICIPIO_CENTROS_MAP[muniKey].operativo;
+    }
+  }
+
+  if (!canonical) {
+    const acopioKey = String(exp.centroAcopio || '')
+      .trim()
+      .toUpperCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    if (acopioKey && ACOPIO_TO_OPERATIVO_MAP[acopioKey]) {
+      canonical = ACOPIO_TO_OPERATIVO_MAP[acopioKey];
+    }
+  }
+
+  if (canonical && canonical in CENTRO_OPERATIVO_PRIORITY) {
+    return { rank: CENTRO_OPERATIVO_PRIORITY[canonical], label: canonical };
+  }
+
+  // Fallback for any non-standard Centro Operativo: place alphabetically after the 5 canonical centers
+  return {
+    rank: CANONICAL_CENTROS_OPERATIVOS.length + 10,
+    label: raw.toUpperCase() || 'ZZZ',
+  };
+}
+
+export function sortExpendiosByCentroOperativoYAlfabetico(expendios: ExpendioData[]): ExpendioData[] {
+  return [...expendios].sort((a, b) => {
+    const coA = resolveCentroOperativoForSort(a);
+    const coB = resolveCentroOperativoForSort(b);
+    if (coA.rank !== coB.rank) {
+      return coA.rank - coB.rank;
+    }
+    if (coA.label !== coB.label) {
+      return coA.label.localeCompare(coB.label, 'es', { sensitivity: 'base' });
+    }
+    const muniA = String(a.municipio || a.localidad || '').trim();
+    const muniB = String(b.municipio || b.localidad || '').trim();
+    const muniCmp = muniA.localeCompare(muniB, 'es', { sensitivity: 'base', numeric: true });
+    if (muniCmp !== 0) {
+      return muniCmp;
+    }
+    const encA = String(a.encargado || '').trim();
+    const encB = String(b.encargado || '').trim();
+    return encA.localeCompare(encB, 'es', { sensitivity: 'base' });
+  });
+}
+
 export async function generateReporteFotograficoPDF(expendios: ExpendioData[], options?: { municipioFilter?: string }) {
   const pdf = new jsPDF('p', 'mm', 'letter');
 
@@ -928,8 +1025,8 @@ export async function generateReporteFotograficoPDF(expendios: ExpendioData[], o
     listToProcess = expendios;
   }
 
-  // Sort list by Municipio name
-  const sortedList = [...listToProcess].sort((a, b) => (a.municipio || '').localeCompare(b.municipio || ''));
+  // Orden oficial consolidado: Centros Operativos (Arauca, Bucaramanga, Cúcuta, San Gil, Valledupar) y luego alfabéticamente por municipio
+  const sortedList = sortExpendiosByCentroOperativoYAlfabetico(listToProcess);
 
   for (let i = 0; i < sortedList.length; i++) {
     await renderExpendioPageOnPDF(pdf, sortedList[i], i === 0);
@@ -951,9 +1048,10 @@ export async function generateReporteFotograficoSinglePDF(expendio: ExpendioData
 
 export async function generateReporteFotograficoZip(expendios: ExpendioData[]) {
   const zip = new JSZip();
+  const sortedList = sortExpendiosByCentroOperativoYAlfabetico(expendios);
 
-  for (let i = 0; i < expendios.length; i++) {
-    const exp = expendios[i];
+  for (let i = 0; i < sortedList.length; i++) {
+    const exp = sortedList[i];
     const pdf = new jsPDF('p', 'mm', 'letter');
     await renderExpendioPageOnPDF(pdf, exp, true);
     const pdfBlob = pdf.output('blob');

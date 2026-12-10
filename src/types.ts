@@ -10,6 +10,7 @@ export interface ExpendioData {
   cedula: string;
   direccionPunto: string;
   telefonoPunto: string;
+  telefonoAdicional?: string;
   telefono?: string;
   
   // 7 Fotos oficiales requeridas

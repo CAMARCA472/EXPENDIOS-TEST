@@ -1787,6 +1787,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
           (e.cedula || '').includes(term) ||
           (e.direccionPunto || '').toLowerCase().includes(term) ||
           (e.telefonoPunto || '').includes(term) ||
+          (e.telefonoAdicional || '').includes(term) ||
           (e.usuarioSipost || '').toLowerCase().includes(term) ||
           (e.centroOperativo || '').toLowerCase().includes(term) ||
           (e.centroAcopio || '').toLowerCase().includes(term) ||
@@ -4516,7 +4517,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
                       <td className="py-2.5 px-3 font-semibold text-slate-100">{exp.encargado}</td>
                       <td className="py-2.5 px-3 font-mono text-slate-300">{exp.cedula}</td>
                       <td className="py-2.5 px-3 text-slate-300 max-w-[220px] truncate">{exp.direccionPunto || 'SEDE PRINCIPAL'}</td>
-                      <td className="py-2.5 px-3 font-mono text-slate-400">{exp.telefonoPunto || 'Sin Tel.'}</td>
+                      <td className="py-2.5 px-3 font-mono text-slate-400">
+                        <div>{exp.telefonoPunto || 'Sin Tel.'}</div>
+                        {exp.telefonoAdicional && (
+                          <div className="text-[10px] text-slate-500">Adic: {exp.telefonoAdicional}</div>
+                        )}
+                      </td>
                       
                       {/* Letrero */}
                       <td className="py-2.5 px-3 text-center">

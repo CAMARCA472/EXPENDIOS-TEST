@@ -14,6 +14,7 @@ import { CameraGpsCaptureModal } from './CameraGpsCaptureModal';
 import { getCurrentGpsLocation, stampPhotoWithWatermarkAndGps, GeoCoordinates } from '../utils/photoWatermarkGps';
 import { formatPesos, formatCuentaBancaria } from '../utils/formatters';
 import { isRealPhoto } from '../utils/photoValidation';
+import { sanitizeMobileInput, isValidMobile10 } from '../utils/phoneValidation';
 import { isPhotoConsistentWithExpendio } from '../lib/photoCacheHandler';
 import { getAccessToken } from '../lib/googleAuth';
 import { uploadPhotoToGoogleDrive } from '../lib/googleDriveService';
@@ -256,13 +257,15 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
     const testEncargado = (expendio?.encargado || 'ENCARGADO PRUEBAS CAMARCA').toUpperCase();
     const testCedula = (expendio?.cedula || '').toUpperCase();
     const testDireccion = (expendio?.direccionPunto || 'CRA 15 # 24-30 CENTRO').toUpperCase();
-    const testTelefono = (expendio?.telefonoPunto || '3182822512').toUpperCase();
+    const testTelefono = sanitizeMobileInput(expendio?.telefonoPunto || '3182822512') || '3182822512';
+    const testTelefonoAdicional = sanitizeMobileInput(expendio?.telefonoAdicional || '');
     const testEmail = (expendio?.correoElectronico || 'expendio.pruebas@camarca.com').toUpperCase();
 
     setEncargado(testEncargado);
     setCedulaInput(testCedula);
     setDireccionPunto(testDireccion);
     setTelefonoPunto(testTelefono);
+    setTelefonoAdicional(testTelefonoAdicional);
     setTipoBanco('NEQUI');
     setOtroBanco('');
     setBanco('NEQUI');
@@ -305,7 +308,10 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
     (initialDraft?.direccionPunto || expendio?.direccionPunto || '').toUpperCase()
   );
   const [telefonoPunto, setTelefonoPunto] = useState<string>(
-    (initialDraft?.telefonoPunto || expendio?.telefonoPunto || '').toUpperCase()
+    sanitizeMobileInput(initialDraft?.telefonoPunto || expendio?.telefonoPunto || '')
+  );
+  const [telefonoAdicional, setTelefonoAdicional] = useState<string>(
+    sanitizeMobileInput(initialDraft?.telefonoAdicional ?? expendio?.telefonoAdicional ?? '')
   );
   const [cuentaBancaria, setCuentaBancaria] = useState<string>(
     (initialDraft?.cuentaBancaria || expendio?.cuentaBancaria || '').toUpperCase()
@@ -347,7 +353,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
         cedula: expendio.cedula,
         encargado: encargado.toUpperCase(),
         direccionPunto: direccionPunto.toUpperCase(),
-        telefonoPunto: telefonoPunto.toUpperCase(),
+        telefonoPunto: sanitizeMobileInput(telefonoPunto),
+        telefonoAdicional: sanitizeMobileInput(telefonoAdicional),
         cuentaBancaria: cuentaBancaria.toUpperCase(),
         banco: finalBancoDraft,
         correoElectronico: correoElectronico.toUpperCase(),
@@ -364,6 +371,7 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
     encargado,
     direccionPunto,
     telefonoPunto,
+    telefonoAdicional,
     cuentaBancaria,
     tipoBanco,
     otroBanco,
@@ -501,7 +509,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
           cedula: expendio.cedula,
           encargado: draft.encargado,
           direccionPunto: draft.direccionPunto,
-          telefonoPunto: draft.telefonoPunto,
+          telefonoPunto: sanitizeMobileInput(draft.telefonoPunto),
+          telefonoAdicional: sanitizeMobileInput(draft.telefonoAdicional || ''),
           cuentaBancaria: draft.cuentaBancaria,
           banco: draft.banco,
           correoElectronico: draft.correoElectronico,
@@ -1189,6 +1198,18 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
   // Handler Form 1: Save Contact & Bank Info
   const handleSaveContact = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanTel = sanitizeMobileInput(telefonoPunto);
+    const cleanTelAdicional = sanitizeMobileInput(telefonoAdicional);
+
+    if (!isValidMobile10(cleanTel)) {
+      setMsgForm1('⚠️ El Número de Celular principal debe tener exactamente 10 dígitos numéricos (solo números).');
+      return;
+    }
+    if (cleanTelAdicional.length > 0 && !isValidMobile10(cleanTelAdicional)) {
+      setMsgForm1('⚠️ El Celular Adicional es opcional, pero si lo escribes debe tener exactamente 10 dígitos numéricos.');
+      return;
+    }
+
     setSavingForm1(true);
     setMsgForm1('');
 
@@ -1202,7 +1223,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
           cedula: expendio.cedula,
           encargado: encargado.toUpperCase(),
           direccionPunto: direccionPunto.toUpperCase(),
-          telefonoPunto: telefonoPunto.toUpperCase(),
+          telefonoPunto: cleanTel,
+          telefonoAdicional: cleanTelAdicional,
           cuentaBancaria: cuentaBancaria.toUpperCase(),
           banco: finalBanco,
           correoElectronico: correoElectronico.toUpperCase(),
@@ -1240,7 +1262,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
             cedula: expendio.cedula,
             encargado: encargado.toUpperCase(),
             direccionPunto: direccionPunto.toUpperCase(),
-            telefonoPunto: telefonoPunto.toUpperCase(),
+            telefonoPunto: cleanTel,
+            telefonoAdicional: cleanTelAdicional,
             cuentaBancaria: cuentaBancaria.toUpperCase(),
             banco: finalBanco,
             correoElectronico: correoElectronico.toUpperCase(),
@@ -1255,7 +1278,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
         ...expendio,
         encargado: encargado.toUpperCase(),
         direccionPunto: direccionPunto.toUpperCase(),
-        telefonoPunto: telefonoPunto.toUpperCase(),
+        telefonoPunto: cleanTel,
+        telefonoAdicional: cleanTelAdicional,
         cuentaBancaria: cuentaBancaria.toUpperCase(),
         banco: finalBanco,
         correoElectronico: correoElectronico.toUpperCase(),
@@ -1277,8 +1301,21 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
   // Handler First Login Modal: Mandatory Initial Data Update
   const handleSaveFirstLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!encargado.trim() || !direccionPunto.trim() || !telefonoPunto.trim() || !cuentaBancaria.trim() || !correoElectronico.trim()) {
+    const cleanTel = sanitizeMobileInput(telefonoPunto);
+    const cleanTelAdicional = sanitizeMobileInput(telefonoAdicional);
+
+    if (!encargado.trim() || !direccionPunto.trim() || !cleanTel || !cuentaBancaria.trim() || !correoElectronico.trim()) {
       setMsgFirstLogin('Por favor complete todos los campos requeridos.');
+      return;
+    }
+
+    if (!isValidMobile10(cleanTel)) {
+      setMsgFirstLogin('El Número de Celular principal debe tener exactamente 10 dígitos numéricos (solo números).');
+      return;
+    }
+
+    if (cleanTelAdicional.length > 0 && !isValidMobile10(cleanTelAdicional)) {
+      setMsgFirstLogin('El Celular Adicional es opcional, pero si lo diligencias debe tener exactamente 10 dígitos numéricos.');
       return;
     }
 
@@ -1300,7 +1337,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
           cedula: expendio.cedula,
           encargado: encargado.toUpperCase(),
           direccionPunto: direccionPunto.toUpperCase(),
-          telefonoPunto: telefonoPunto.toUpperCase(),
+          telefonoPunto: cleanTel,
+          telefonoAdicional: cleanTelAdicional,
           cuentaBancaria: cuentaBancaria.toUpperCase(),
           banco: finalBanco,
           correoElectronico: correoElectronico.toUpperCase(),
@@ -1341,7 +1379,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
             cedula: expendio.cedula,
             encargado: encargado.toUpperCase(),
             direccionPunto: direccionPunto.toUpperCase(),
-            telefonoPunto: telefonoPunto.toUpperCase(),
+            telefonoPunto: cleanTel,
+            telefonoAdicional: cleanTelAdicional,
             cuentaBancaria: cuentaBancaria.toUpperCase(),
             banco: finalBanco,
             correoElectronico: correoElectronico.toUpperCase(),
@@ -1356,7 +1395,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
         ...expendio,
         encargado: encargado.toUpperCase(),
         direccionPunto: direccionPunto.toUpperCase(),
-        telefonoPunto: telefonoPunto.toUpperCase(),
+        telefonoPunto: cleanTel,
+        telefonoAdicional: cleanTelAdicional,
         cuentaBancaria: cuentaBancaria.toUpperCase(),
         banco: finalBanco,
         correoElectronico: correoElectronico.toUpperCase(),
@@ -1557,6 +1597,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
                 setCedulaInput={setCedulaInput}
                 telefonoPunto={telefonoPunto}
                 setTelefonoPunto={setTelefonoPunto}
+                telefonoAdicional={telefonoAdicional}
+                setTelefonoAdicional={setTelefonoAdicional}
                 direccionPunto={direccionPunto}
                 setDireccionPunto={setDireccionPunto}
                 cuentaBancaria={cuentaBancaria}
@@ -1840,6 +1882,8 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
         setDireccionPunto={setDireccionPunto}
         telefonoPunto={telefonoPunto}
         setTelefonoPunto={setTelefonoPunto}
+        telefonoAdicional={telefonoAdicional}
+        setTelefonoAdicional={setTelefonoAdicional}
         cuentaBancaria={cuentaBancaria}
         setCuentaBancaria={setCuentaBancaria}
         tipoBanco={tipoBanco}
