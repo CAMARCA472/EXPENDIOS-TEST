@@ -190,6 +190,23 @@ import {
   formatDateCanonical,
   formatDateTimeCanonical,
 } from './server/dateUtils.ts';
+import {
+  downloadPhotoFromS3Bucket,
+  deletePhotoFromS3Bucket,
+} from './src/lib/awsS3Storage.ts';
+import {
+  SIGNED_CUENTAS_DRIVE_ROOT,
+  sanitizeFilePart,
+  extractMonthAndYearFromPeriod,
+  buildSignedCuentaPdfFilename,
+  buildSignedCuentaS3Key,
+  getCentroOperativoRank,
+  extractOcrTextWithTesseract,
+  buildUltraCompressedOcrPdf,
+  ensureMonthlySignedAccountsDriveFolder,
+  uploadOrUpdatePdfInDriveFolder,
+  downloadFileFromGoogleDriveServer,
+} from './server/signedCuentaPdfService.ts';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -201,7 +218,10 @@ let aiClient: GoogleGenAI | null = null;
 function getGeminiAI(): GoogleGenAI | null {
   try {
     if (!aiClient) {
-      aiClient = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
+      aiClient = new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY || '',
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
     }
     return aiClient;
   } catch (err) {
@@ -2977,6 +2997,230 @@ app.get('/api/expendio/documentos', async (req: any, res: any) => {
 
 app.get('/api/cuentas-cargadas', handleGetCuentasCargadas);
 app.get('/api/expendio/cuentas-cargadas/:cedula', handleGetCuentasCargadas);
+
+// ==========================================
+// RESOLUCION UNIFICADA DE ACCESO A GOOGLE DRIVE Y BINARIOS DE CUENTAS FIRMADAS
+// ==========================================
+async function resolveServerGoogleDriveAccessToken(
+  preferredToken?: string
+): Promise<{ token: string; source: 'request' | 'stored' | 'refreshed' } | null> {
+  const cleanPreferred = String(preferredToken || '').trim();
+  if (cleanPreferred.length > 20) {
+    return { token: cleanPreferred, source: 'request' };
+  }
+
+  const nowWithBuffer = Date.now() + 60 * 1000;
+  try {
+    const fileCreds = loadGoogleDriveCredentials();
+    if (
+      fileCreds?.accessToken &&
+      String(fileCreds.accessToken).trim().length > 20 &&
+      (!fileCreds.expiresAt || Number(fileCreds.expiresAt) > nowWithBuffer)
+    ) {
+      return { token: String(fileCreds.accessToken).trim(), source: 'stored' };
+    }
+  } catch {}
+
+  try {
+    const db = loadDatabase();
+    const dbToken = String(db.config?.googleDriveAccessToken || '').trim();
+    const dbExpires = Number(db.config?.googleDriveTokenExpiresAt || 0);
+    if (dbToken.length > 20 && (!dbExpires || dbExpires > nowWithBuffer)) {
+      return { token: dbToken, source: 'stored' };
+    }
+  } catch {}
+
+  try {
+    const refreshed = await refreshServerDriveToken();
+    if (refreshed.success && refreshed.accessToken) {
+      return { token: refreshed.accessToken, source: 'refreshed' };
+    }
+  } catch {}
+
+  return null;
+}
+
+function resolveLocalScannedFilePath(fotoUrl?: string): string | null {
+  if (!fotoUrl) return null;
+  const raw = String(fotoUrl).trim();
+  if (!raw || raw.startsWith('/api/')) return null;
+  const baseName = path.basename(raw.split('?')[0]);
+  if (!baseName || baseName === '.' || baseName === '..') return null;
+  const resolvedBase = path.resolve(scannedDir);
+  const resolvedCandidate = path.resolve(scannedDir, baseName);
+  if (!resolvedCandidate.startsWith(resolvedBase + path.sep)) return null;
+  return fs.existsSync(resolvedCandidate) ? resolvedCandidate : null;
+}
+
+async function loadSignedCuentaBinary(
+  cuenta: CuentaCargadaExpendio,
+  preferredDriveToken?: string
+): Promise<{
+  buffer: Buffer;
+  contentType: string;
+  source: 's3' | 'drive' | 'local';
+  fileName: string;
+  needsDriveAuth?: boolean;
+} | null> {
+  const { mes, anio } = extractMonthAndYearFromPeriod(cuenta.periodo || '');
+  const fallbackFileName =
+    cuenta.fileName ||
+    buildSignedCuentaPdfFilename({
+      municipio: cuenta.municipio || cuenta.expendio || 'EXPENDIO',
+      cedula: cuenta.cedula || '',
+      mes: cuenta.mesPeriodo || mes,
+      anio: cuenta.anioPeriodo || anio,
+    });
+
+  // 1. Prioridad 1: AWS S3
+  if (cuenta.s3Key) {
+    try {
+      const s3Res = await downloadPhotoFromS3Bucket(cuenta.s3Key, cuenta.s3Bucket);
+      if (s3Res && s3Res.buffer && s3Res.buffer.length > 0) {
+        const isPdf = s3Res.buffer.subarray(0, 4).toString('utf8') === '%PDF';
+        return {
+          buffer: s3Res.buffer,
+          contentType: isPdf ? 'application/pdf' : cuenta.mimeType || s3Res.contentType || 'image/jpeg',
+          source: 's3',
+          fileName: isPdf ? fallbackFileName : fallbackFileName.replace(/\.pdf$/i, '.jpg'),
+        };
+      }
+    } catch (err: any) {
+      console.warn(`[SignedCuenta] Falló lectura desde S3 (${cuenta.s3Key}):`, err?.message || err);
+    }
+  }
+
+  // 2. Prioridad 2: Google Drive (después de archivado y limpieza de S3)
+  let driveAuthMissing = false;
+  if (cuenta.driveFileId) {
+    const resolved = await resolveServerGoogleDriveAccessToken(preferredDriveToken);
+    if (!resolved) {
+      driveAuthMissing = true;
+    } else {
+      try {
+        const driveRes = await downloadFileFromGoogleDriveServer(resolved.token, cuenta.driveFileId);
+        const isPdf = driveRes.buffer.subarray(0, 4).toString('utf8') === '%PDF';
+        return {
+          buffer: driveRes.buffer,
+          contentType: isPdf ? 'application/pdf' : cuenta.mimeType || driveRes.contentType || 'application/pdf',
+          source: 'drive',
+          fileName: isPdf ? fallbackFileName : fallbackFileName.replace(/\.pdf$/i, '.jpg'),
+        };
+      } catch (err: any) {
+        if (err?.status === 401) {
+          const refreshed = await refreshServerDriveToken();
+          if (refreshed.success && refreshed.accessToken) {
+            try {
+              const retryRes = await downloadFileFromGoogleDriveServer(refreshed.accessToken, cuenta.driveFileId);
+              const isPdf = retryRes.buffer.subarray(0, 4).toString('utf8') === '%PDF';
+              return {
+                buffer: retryRes.buffer,
+                contentType: isPdf ? 'application/pdf' : cuenta.mimeType || retryRes.contentType || 'application/pdf',
+                source: 'drive',
+                fileName: isPdf ? fallbackFileName : fallbackFileName.replace(/\.pdf$/i, '.jpg'),
+              };
+            } catch {}
+          }
+          driveAuthMissing = true;
+        }
+        console.warn(`[SignedCuenta] Falló lectura desde Google Drive (${cuenta.driveFileId}):`, err?.message || err);
+      }
+    }
+  }
+
+  // 3. Prioridad 3: Archivo local legacy en uploads/scanned_cuentas
+  const localCandidates = [
+    resolveLocalScannedFilePath(cuenta.fotoUrl),
+    resolveLocalScannedFilePath(cuenta.imagenEscaneadaUrl),
+    cuenta.fileName ? resolveLocalScannedFilePath(`/uploads/scanned_cuentas/${cuenta.fileName}`) : null,
+  ].filter(Boolean) as string[];
+
+  for (const localPath of localCandidates) {
+    try {
+      const buf = fs.readFileSync(localPath);
+      if (buf && buf.length > 0) {
+        const isPdf = buf.subarray(0, 4).toString('utf8') === '%PDF' || localPath.toLowerCase().endsWith('.pdf');
+        return {
+          buffer: buf,
+          contentType: isPdf ? 'application/pdf' : 'image/jpeg',
+          source: 'local',
+          fileName: isPdf ? fallbackFileName : path.basename(localPath),
+        };
+      }
+    } catch {}
+  }
+
+  if (driveAuthMissing) {
+    return {
+      buffer: Buffer.alloc(0),
+      contentType: 'application/pdf',
+      source: 'drive',
+      fileName: fallbackFileName,
+      needsDriveAuth: true,
+    };
+  }
+
+  return null;
+}
+
+// Endpoint unificado autenticado para visualizar/descargar una cuenta firmada desde S3, Google Drive o almacenamiento local
+app.get('/api/cuentas-cargadas/:id/archivo', requireAuthenticatedUser, async (req: AuthRequest, res) => {
+  try {
+    const user = req.user!;
+    const { id } = req.params;
+    const db = loadDatabase();
+    const cuenta = (db.cuentasCargadas || []).find((c) => c.id === id);
+
+    if (!cuenta) {
+      return res.status(404).json({ success: false, message: 'Cuenta firmada no encontrada.' });
+    }
+
+    const cleanDigits = (s?: any) => String(s || '').replace(/[^0-9]/g, '');
+    const isAdminOrCliente = user.roles.includes('admin') || user.roles.includes('cliente');
+    if (!isAdminOrCliente && cleanDigits(cuenta.cedula) !== cleanDigits(user.cedula)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Acceso denegado: No tienes permisos para visualizar cuentas firmadas de otro expendio.',
+      });
+    }
+
+    const preferredDriveToken = String(req.headers['x-google-access-token'] || '').trim() || undefined;
+    const binary = await loadSignedCuentaBinary(cuenta, preferredDriveToken);
+
+    if (!binary) {
+      return res.status(404).json({
+        success: false,
+        message: 'El archivo PDF/imagen de esta cuenta firmada no se encuentra disponible.',
+      });
+    }
+
+    if (binary.needsDriveAuth) {
+      return res.status(428).json({
+        success: false,
+        needsGoogleDriveAuth: true,
+        driveUrl: cuenta.driveUrl || null,
+        driveFolderPath: cuenta.driveFolderPath || null,
+        message: 'Esta cuenta ya fue archivada en Google Drive. Conecta Google Drive para previsualizarla en línea.',
+      });
+    }
+
+    const downloadMode = String(req.query.download || '') === '1';
+    const safeFilename = binary.fileName.replace(/["\r\n]/g, '_');
+
+    res.setHeader('Content-Type', binary.contentType);
+    res.setHeader('Content-Disposition', `${downloadMode ? 'attachment' : 'inline'}; filename="${safeFilename}"`);
+    res.setHeader('X-Storage-Source', binary.source);
+    res.setHeader('Access-Control-Expose-Headers', 'X-Storage-Source, Content-Disposition');
+    res.setHeader('Cache-Control', 'private, max-age=120');
+    return res.send(binary.buffer);
+  } catch (err: any) {
+    console.error('[SignedCuenta Archivo] Error sirviendo archivo:', err);
+    return res.status(500).json({
+      success: false,
+      message: `Error cargando archivo de cuenta firmada: ${err.message}`,
+    });
+  }
+});
 
 // Endpoint GET for expendio by id
 app.use((req, res, next) => {
@@ -9476,7 +9720,7 @@ async function analizarCuentaCobroConIA(
     valorRegistrado?: number;
     centroOperativo?: string;
   }
-): Promise<AnalisisIACuentaCobro> {
+): Promise<AnalisisIACuentaCobro & { textoOcrCompleto?: string }> {
   const base64Image = imageBuffer.toString('base64');
   let extraido: NonNullable<AnalisisIACuentaCobro['extraido']> = {
     encargado: '',
@@ -9489,13 +9733,14 @@ async function analizarCuentaCobroConIA(
     tieneFirma: false,
     observacionesDetectadas: '',
   };
+  let textoOcrCompleto = '';
   let confianza: 'Alta' | 'Media' | 'Baja' = 'Alta';
 
   const ai = getGeminiAI();
   if (ai) {
     try {
-      const prompt = `Actúa como un auditor tributario y perito en verificación de Cuentas de Cobro en Colombia.
-Analiza minuciosamente la imagen de la Cuenta de Cobro firmada adjunta.
+      const prompt = `Actúa como un auditor tributario y perito OCR en verificación de Cuentas de Cobro en Colombia.
+Analiza minuciosamente el documento de la Cuenta de Cobro firmada adjunto.
 
 Extrae con máxima precisión la siguiente información del documento:
 1. "encargado": Nombre completo de la persona/encargado que firma o emite la cuenta.
@@ -9507,6 +9752,7 @@ Extrae con máxima precisión la siguiente información del documento:
 7. "periodo": Mes y año del periodo cobrado (ej: "FEBRERO 2026", "MARZO 2026").
 8. "tieneFirma": booleano true/false que indica si en la parte inferior se aprecia una firma manuscrita estampada.
 9. "observacionesDetectadas": Cualquier novedad, texto escrito a mano, cambio o alteración visible.
+10. "textoOcrCompleto": Transcripción OCR limpia y completa en texto plano de todo el contenido legible del documento (encabezados, fechas, montos, conceptos, cédula, cuenta bancaria, nombre y firma), separado por saltos de línea.
 
 Devuelve EXCLUSIVAMENTE un objeto JSON válido con la siguiente estructura:
 {
@@ -9518,11 +9764,12 @@ Devuelve EXCLUSIVAMENTE un objeto JSON válido con la siguiente estructura:
   "valor": 121200,
   "periodo": "...",
   "tieneFirma": true,
-  "observacionesDetectadas": "..."
+  "observacionesDetectadas": "...",
+  "textoOcrCompleto": "..."
 }`;
 
       const response = await ai.models.generateContent({
-        model: 'gemini-3-flash-preview',
+        model: 'gemini-4-hydrogen',
         contents: [
           {
             role: 'user',
@@ -9558,6 +9805,9 @@ Devuelve EXCLUSIVAMENTE un objeto JSON válido con la siguiente estructura:
           tieneFirma: Boolean(parsed.tieneFirma),
           observacionesDetectadas: parsed.observacionesDetectadas || '',
         };
+        if (parsed.textoOcrCompleto) {
+          textoOcrCompleto = String(parsed.textoOcrCompleto).trim();
+        }
       } catch (errJson) {
         console.warn('Error parseando JSON de Gemini OCR:', errJson, responseText);
       }
@@ -9627,10 +9877,11 @@ Devuelve EXCLUSIVAMENTE un objeto JSON válido con la siguiente estructura:
     resumen,
     fechaAnalisis: new Date().toISOString(),
     confianza,
+    textoOcrCompleto: textoOcrCompleto || undefined,
   };
 }
 
-// 10. CUENTAS DE COBRO CARGADAS (Scanner / Cámara Magic Pro)
+// 10. CUENTAS DE COBRO CARGADAS (Scanner / Cámara Magia Pro -> PDF Ultracomprimido con OCR en AWS S3)
 function handleGetCuentasCargadas(req: any, res: any) {
   const user = extractAuthenticatedUser(req);
   if (!user) {
@@ -9638,11 +9889,11 @@ function handleGetCuentasCargadas(req: any, res: any) {
   }
 
   const cleanDigits = (s?: any) => String(s || '').replace(/[^0-9]/g, '');
-  const { periodo } = req.query;
+  const { periodo, mes, anio } = req.query;
   const db = loadDatabase();
   let list = db.cuentasCargadas || [];
 
-  if (user.roles.includes('admin')) {
+  if (user.roles.includes('admin') || user.roles.includes('cliente')) {
     const cedulaParam = req.params?.cedula || req.query?.cedula;
     if (cedulaParam) {
       const targetCed = cleanDigits(cedulaParam);
@@ -9659,6 +9910,24 @@ function handleGetCuentasCargadas(req: any, res: any) {
     list = list.filter((c) => normalizePeriodKey(c.periodo) === targetPerNorm);
   }
 
+  if (mes) {
+    const targetMes = sanitizeFilePart(String(mes), '');
+    list = list.filter((c) => {
+      const parsed = extractMonthAndYearFromPeriod(c.periodo || '');
+      const itemMes = sanitizeFilePart(c.mesPeriodo || parsed.mes, '');
+      return itemMes === targetMes;
+    });
+  }
+
+  if (anio) {
+    const targetAnio = String(anio).trim();
+    list = list.filter((c) => {
+      const parsed = extractMonthAndYearFromPeriod(c.periodo || '');
+      const itemAnio = String(c.anioPeriodo || parsed.anio).trim();
+      return itemAnio === targetAnio;
+    });
+  }
+
   res.json({ success: true, data: list });
 }
 
@@ -9666,9 +9935,8 @@ function handleGetCuentasCargadas(req: any, res: any) {
 
 app.post('/api/expendio/cargar-cuenta', requireExpendio, async (req: AuthRequest, res) => {
   try {
-    const user = req.user!;
-    const { encargado, expendio, municipio, periodo, fotoBase64, monto } = req.body;
-    if (!fotoBase64) {
+    const { encargado, periodo, fotoBase64, monto } = req.body;
+    if (!fotoBase64 || typeof fotoBase64 !== 'string') {
       return res.status(400).json({ success: false, message: 'La fotografía escaneada es requerida.' });
     }
 
@@ -9679,34 +9947,41 @@ app.post('/api/expendio/cargar-cuenta', requireExpendio, async (req: AuthRequest
     }
 
     const cleanCedula = ownExpendio.cedula;
-    const cleanMunicipio = ownExpendio.municipio || ownExpendio.localidad || 'ARAUCA';
+    const cleanMunicipio = (ownExpendio.municipio || ownExpendio.localidad || 'ARAUCA').trim().toUpperCase();
     const periodoFinal = String(periodo || currentDb.config?.periodoHabilitadoDescarga || 'FEBRERO 2026').trim().toUpperCase();
+    const { mes: mesPeriodo, anio: anioPeriodo } = extractMonthAndYearFromPeriod(periodoFinal);
 
-    // Save base64 image to scanned_cuentas folder
-    let fotoUrl = '';
-    const base64Data = fotoBase64.replace(/^data:image\/\w+;base64,/, '');
-    const filename = `scanned-cc-${cleanCedula.replace(/[^0-9]/g, '')}-${Date.now()}.jpg`;
-    const fullPath = path.join(scannedDir, filename);
+    // Decodificar imagen y validar tamaño razonable (máx 15 MB)
+    const mimeMatch = fotoBase64.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+    const inputMimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+    const base64Data = fotoBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
     const imageBuffer = Buffer.from(base64Data, 'base64');
-    fs.writeFileSync(fullPath, imageBuffer);
-    fotoUrl = `/uploads/scanned_cuentas/${filename}`;
 
-    // Find expected data in Database (from relacionPagos or expendios) to perform AI comparison
+    if (!imageBuffer || imageBuffer.length < 100) {
+      return res.status(400).json({ success: false, message: 'La imagen capturada está vacía o dañada.' });
+    }
+    if (imageBuffer.length > 15 * 1024 * 1024) {
+      return res.status(413).json({ success: false, message: 'La imagen supera el límite máximo permitido de 15 MB.' });
+    }
+
+    // Buscar datos esperados en Relación de Pagos / Expendios para auditoría cruzada IA
     const cleanDigits = (s?: string) => (s || '').replace(/[^0-9]/g, '');
-    const [mesParte] = periodoFinal.split(' ');
-    const mesNorm = (mesParte || 'FEBRERO').toUpperCase();
 
     const pagoRegistrado = (currentDb.relacionPagos || []).find(
       (p) =>
         (cleanDigits(p.cedula) === cleanDigits(cleanCedula) ||
           p.municipio.trim().toUpperCase() === cleanMunicipio) &&
-        (p.mes.toUpperCase() === mesNorm || !p.mes)
+        (String(p.mes || '').toUpperCase() === mesPeriodo || !p.mes)
     );
 
     const expRegistrado = (currentDb.expendios || []).find(
       (e) =>
         e.municipio.trim().toUpperCase() === cleanMunicipio ||
         cleanDigits(e.cedula) === cleanDigits(cleanCedula)
+    );
+
+    const centroOperativo = normalizeCentroOperativo(
+      pagoRegistrado?.centroOperativo || expRegistrado?.centroOperativo || ownExpendio.centroOperativo || 'PO.ARAUCA'
     );
 
     const datosEsperados = {
@@ -9717,45 +9992,147 @@ app.post('/api/expendio/cargar-cuenta', requireExpendio, async (req: AuthRequest
       cuentaRegistrada: pagoRegistrado?.cuenta || (expRegistrado?.telefonoPunto ? `NEQUI ${expRegistrado.telefonoPunto}` : 'NEQUI'),
       bancoRegistrado: pagoRegistrado?.banco || 'NEQUI',
       valorRegistrado: pagoRegistrado?.valorCancelar || expRegistrado?.valorMensual || Number(monto) || 0,
-      centroOperativo: pagoRegistrado?.centroOperativo || expRegistrado?.centroOperativo || 'ARAUCA',
+      centroOperativo,
     };
 
-    // Run AI Document Analysis and Discrepancy Detection
-    const analisisIA = await analizarCuentaCobroConIA(imageBuffer, 'image/jpeg', datosEsperados);
+    // 1. Ejecutar Auditoría IA + Extracción OCR primaria (Gemini)
+    const analisisConOcr = await analizarCuentaCobroConIA(imageBuffer, inputMimeType, datosEsperados);
+    const { textoOcrCompleto, ...analisisIA } = analisisConOcr;
 
-    let driveUrl = '';
-    let driveFileId = '';
+    // 2. Respaldo OCR local con Tesseract si Gemini no retornó texto OCR suficiente
+    let textoOcr = String(textoOcrCompleto || '').trim();
+    let ocrEngine: 'gemini' | 'tesseract' | 'fallback' = 'gemini';
+    if (textoOcr.length < 20) {
+      const tessText = await extractOcrTextWithTesseract(imageBuffer);
+      if (tessText && tessText.length >= 15) {
+        textoOcr = tessText;
+        ocrEngine = 'tesseract';
+      } else {
+        ocrEngine = 'fallback';
+      }
+    }
+
+    // 3. Generar PDF tamaño Carta ULTRACOMPRIMIDO con capa de texto OCR invisible buscable
+    const pdfBuild = await buildUltraCompressedOcrPdf({
+      inputImageBuffer: imageBuffer,
+      ocrText: textoOcr,
+      metadata: {
+        municipio: cleanMunicipio,
+        encargado: datosEsperados.encargado,
+        cedula: datosEsperados.cedula,
+        periodo: periodoFinal,
+        centroOperativo,
+        valor: datosEsperados.valorRegistrado,
+      },
+    });
 
     const newId = `cc-cargada-${Date.now()}`;
+    const fileName = buildSignedCuentaPdfFilename({
+      municipio: cleanMunicipio,
+      cedula: cleanCedula,
+      mes: mesPeriodo,
+      anio: anioPeriodo,
+    });
+    const s3Key = buildSignedCuentaS3Key({
+      municipio: cleanMunicipio,
+      cedula: cleanCedula,
+      mes: mesPeriodo,
+      anio: anioPeriodo,
+    });
+
+    // 4. Almacenar PDF ultracomprimido en AWS S3 (con respaldo local si S3 no está configurado)
+    let storageLocation: 's3' | 'drive' | 'local' = 's3';
+    let storedS3Key: string | undefined = s3Key;
+    let storedS3Bucket: string | undefined;
+
+    const s3Upload = await uploadPhotoToS3Bucket({
+      buffer: pdfBuild.pdfBuffer,
+      key: s3Key,
+      contentType: 'application/pdf',
+      metadata: {
+        cuentaId: newId,
+        municipio: sanitizeFilePart(cleanMunicipio, 'EXPENDIO'),
+        cedula: cleanDigits(cleanCedula),
+        periodo: sanitizeFilePart(periodoFinal, 'PERIODO'),
+        ocrEngine,
+      },
+    });
+
+    if (s3Upload.success) {
+      storageLocation = 's3';
+      storedS3Key = s3Upload.key;
+      storedS3Bucket = s3Upload.bucket;
+    } else {
+      console.warn('[Magia Pro PDF] AWS S3 no disponible, guardando PDF en almacenamiento local:', s3Upload.error);
+      storageLocation = 'local';
+      storedS3Key = undefined;
+      const localPdfName = `scanned-cc-${cleanDigits(cleanCedula)}-${Date.now()}.pdf`;
+      const fullPath = path.join(scannedDir, localPdfName);
+      fs.writeFileSync(fullPath, pdfBuild.pdfBuffer);
+      // Guardar también el nombre local en fileName si falló S3
+      storedS3Bucket = undefined;
+    }
+
+    const canonicalArchivoUrl = `/api/cuentas-cargadas/${encodeURIComponent(newId)}/archivo`;
+    const localFallbackUrl =
+      storageLocation === 'local'
+        ? `/uploads/scanned_cuentas/${fs
+            .readdirSync(scannedDir)
+            .filter((f) => f.startsWith(`scanned-cc-${cleanDigits(cleanCedula)}-`) && f.endsWith('.pdf'))
+            .sort()
+            .pop() || fileName}`
+        : canonicalArchivoUrl;
+
     const newCuentaCargada: CuentaCargadaExpendio = {
       id: newId,
       cedula: cleanCedula,
       encargado: datosEsperados.encargado,
       expendio: cleanMunicipio,
       municipio: cleanMunicipio,
+      centroOperativo,
       periodo: periodoFinal,
-      fotoUrl,
+      mesPeriodo,
+      anioPeriodo,
+      fotoUrl: storageLocation === 'local' ? localFallbackUrl : canonicalArchivoUrl,
+      imagenEscaneadaUrl: canonicalArchivoUrl,
+      mimeType: 'application/pdf',
+      fileName,
+      fileSizeBytes: pdfBuild.sizeBytes,
+      textoOcr: pdfBuild.ocrTextEmbedded,
+      ocrEngine,
+      storageLocation,
+      s3Key: storedS3Key,
+      s3Bucket: storedS3Bucket,
       fechaCargue: new Date().toISOString().split('T')[0],
       estado: analisisIA.hayNovedad ? 'Pendiente' : 'Aprobada',
       monto: datosEsperados.valorRegistrado,
       analisisIA,
-      driveUrl: driveUrl || undefined,
-      driveFileId: driveFileId || undefined,
     };
 
+    const replacedS3Keys: Array<{ key: string; bucket?: string }> = [];
+
     await mutateDatabase((database) => {
-      // Remove older uploaded record for same expendio & period if exists
-      database.cuentasCargadas = (database.cuentasCargadas || []).filter(
-        (c) => !(cleanDigits(c.cedula) === cleanDigits(cleanCedula) && c.periodo.toUpperCase() === periodoFinal)
+      const existing = database.cuentasCargadas || [];
+      const toReplace = existing.filter(
+        (c) => cleanDigits(c.cedula) === cleanDigits(cleanCedula) && normalizePeriodKey(c.periodo) === normalizePeriodKey(periodoFinal)
+      );
+      for (const old of toReplace) {
+        if (old.s3Key && old.s3Key !== storedS3Key) {
+          replacedS3Keys.push({ key: old.s3Key, bucket: old.s3Bucket });
+        }
+      }
+
+      database.cuentasCargadas = existing.filter(
+        (c) => !(cleanDigits(c.cedula) === cleanDigits(cleanCedula) && normalizePeriodKey(c.periodo) === normalizePeriodKey(periodoFinal))
       );
       database.cuentasCargadas.unshift(newCuentaCargada);
 
-      // Auto-update or sync with Relacion de Pagos
+      // Sincronizar con Relación de Pagos
       const relIdx = (database.relacionPagos || []).findIndex(
         (p) =>
           (cleanDigits(p.cedula) === cleanDigits(cleanCedula) ||
             p.municipio.trim().toUpperCase() === cleanMunicipio) &&
-          (p.mes.toUpperCase() === mesNorm || !p.mes)
+          (String(p.mes || '').toUpperCase() === mesPeriodo || !p.mes)
       );
 
       if (relIdx !== -1 && database.relacionPagos) {
@@ -9764,40 +10141,429 @@ app.post('/api/expendio/cargar-cuenta', requireExpendio, async (req: AuthRequest
         database.relacionPagos[relIdx].analisisIA = analisisIA;
       }
 
-      // Link signed file to existing official cuenta in db.historial
+      // Vincular soporte firmado PDF a la cuenta oficial en db.historial
       if (Array.isArray(database.historial)) {
         const histMatch = database.historial.find((h) => {
           if (h.tipo !== 'Cuenta de Cobro') return false;
           const hCed = cleanDigits(h.cedula || h.cuentaData?.cedula);
           if (hCed !== cleanDigits(cleanCedula)) return false;
-          const hPer = (h.periodo || h.cuentaData?.periodo || '').toUpperCase();
-          return hPer.includes(mesNorm);
+          const hPer = normalizePeriodKey(h.periodo || h.cuentaData?.periodo || '');
+          return hPer === normalizePeriodKey(periodoFinal) || hPer.includes(mesPeriodo);
         });
 
         if (histMatch) {
           histMatch.cuentaCargadaId = newId;
-          histMatch.soporteFirmadoUrl = fotoUrl;
+          histMatch.soporteFirmadoUrl = canonicalArchivoUrl;
           histMatch.cuentaFirmadaCargada = true;
           histMatch.fechaCargueFirmada = new Date().toISOString().split('T')[0];
         }
       }
     }, { immediateCloudSync: true, throwOnCloudError: true });
 
+    // Limpiar objeto S3 previo si el expendio re-escaneó el mismo periodo
+    for (const oldObj of replacedS3Keys) {
+      try {
+        await deletePhotoFromS3Bucket(oldObj.key, oldObj.bucket);
+      } catch {}
+    }
+
+    const kbSize = Math.max(1, Math.round(pdfBuild.sizeBytes / 1024));
+    const origKb = Math.max(1, Math.round(pdfBuild.originalImageBytes / 1024));
 
     res.json({
       success: true,
       cloudPersisted: true,
       data: newCuentaCargada,
-      message: `✓ Cuenta de cobro firmada cargada y analizada con IA para ${periodoFinal}. ${analisisIA.resumen}`,
+      compression: {
+        originalBytes: pdfBuild.originalImageBytes,
+        pdfBytes: pdfBuild.sizeBytes,
+        ocrEngine,
+        storageLocation,
+      },
+      message: `✓ PDF ultracomprimido con OCR (${kbSize} KB desde ${origKb} KB) guardado en ${storageLocation === 's3' ? 'AWS S3' : 'servidor'} para ${periodoFinal}. ${analisisIA.resumen}`,
     });
-
   } catch (err: any) {
-    console.error('Error al guardar y analizar cuenta escaneada:', err);
-    res.status(500).json({ success: false, message: `Error al procesar la imagen con IA: ${err.message}` });
+    console.error('Error al generar PDF OCR y analizar cuenta escaneada:', err);
+    res.status(500).json({ success: false, message: `Error al procesar la cuenta firmada en PDF con OCR: ${err.message}` });
   }
 });
 
-// Re-analizar con IA una cuenta ya cargada
+// ==========================================
+// RESUMEN MENSUAL Y ARCHIVADO MASIVO A GOOGLE DRIVE + DESCARGA ZIP + LIMPIEZA AWS S3
+// ==========================================
+app.get('/api/admin/cuentas-cargadas/resumen-mensual', requireAdmin, async (req, res) => {
+  try {
+    const rawMes = String(req.query.mes || '').trim().toUpperCase();
+    const rawAnio = String(req.query.anio || new Date().getFullYear()).trim();
+    const targetMes = sanitizeFilePart(rawMes, '');
+    const targetAnio = rawAnio.replace(/\D/g, '').slice(0, 4) || String(new Date().getFullYear());
+
+    const db = loadDatabase();
+    const allCuentas = db.cuentasCargadas || [];
+
+    const filtered = allCuentas
+      .filter((c) => {
+        const parsed = extractMonthAndYearFromPeriod(c.periodo || '');
+        const cMes = sanitizeFilePart(c.mesPeriodo || parsed.mes, '');
+        const cAnio = String(c.anioPeriodo || parsed.anio).trim();
+        const mesMatches = !targetMes || cMes === targetMes;
+        const anioMatches = !targetAnio || cAnio === targetAnio;
+        return mesMatches && anioMatches;
+      })
+      .sort((a, b) => {
+        const rankDiff = getCentroOperativoRank(a.centroOperativo) - getCentroOperativoRank(b.centroOperativo);
+        if (rankDiff !== 0) return rankDiff;
+        return String(a.municipio || a.expendio || '').localeCompare(String(b.municipio || b.expendio || ''), 'es', {
+          sensitivity: 'base',
+        });
+      });
+
+    let enS3 = 0;
+    let enDrive = 0;
+    let enLocal = 0;
+    let totalBytes = 0;
+
+    for (const c of filtered) {
+      totalBytes += Number(c.fileSizeBytes) || 0;
+      if (c.s3Key) {
+        enS3++;
+      } else if (c.storageLocation === 'drive' || c.driveFileId) {
+        enDrive++;
+      } else {
+        enLocal++;
+      }
+    }
+
+    const fileCreds = loadGoogleDriveCredentials();
+    const driveEmail = fileCreds?.email || db.config?.googleDriveAccountEmail || '';
+    const hasRefresh = Boolean(fileCreds?.refreshToken || db.config?.googleDriveRefreshToken);
+    const hasValidAccess = Boolean(
+      (fileCreds?.accessToken && (!fileCreds.expiresAt || Number(fileCreds.expiresAt) > Date.now() + 30000)) ||
+        (db.config?.googleDriveAccessToken &&
+          (!db.config?.googleDriveTokenExpiresAt || Number(db.config.googleDriveTokenExpiresAt) > Date.now() + 30000))
+    );
+
+    res.json({
+      success: true,
+      data: {
+        mes: targetMes || 'TODOS',
+        anio: targetAnio,
+        total: filtered.length,
+        enS3,
+        enDrive,
+        enLocal,
+        totalBytes,
+        driveConnected: hasRefresh || hasValidAccess,
+        driveEmail,
+        folderPath: `${SIGNED_CUENTAS_DRIVE_ROOT} / ${targetAnio} / ${targetMes || 'MES'}`,
+        items: filtered.map((c) => ({
+          id: c.id,
+          municipio: c.municipio || c.expendio,
+          centroOperativo: c.centroOperativo || '',
+          encargado: c.encargado,
+          cedula: c.cedula,
+          periodo: c.periodo,
+          fileSizeBytes: c.fileSizeBytes || 0,
+          storageLocation: c.s3Key ? 's3' : c.driveFileId ? 'drive' : 'local',
+          hasS3Key: Boolean(c.s3Key),
+          hasDriveFile: Boolean(c.driveFileId),
+          driveUrl: c.driveUrl,
+          driveFolderPath: c.driveFolderPath,
+          archivedAt: c.archivedAt,
+        })),
+      },
+    });
+  } catch (err: any) {
+    console.error('Error generando resumen mensual de cuentas cargadas:', err);
+    res.status(500).json({ success: false, message: `Error consultando resumen mensual: ${err.message}` });
+  }
+});
+
+app.post('/api/admin/cuentas-cargadas/archivar-y-descargar-mes', requireAdmin, async (req, res) => {
+  try {
+    const rawMes = String(req.body?.mes || '').trim().toUpperCase();
+    const rawAnio = String(req.body?.anio || new Date().getFullYear()).trim();
+    const preferredToken = String(req.body?.googleAccessToken || req.headers['x-google-access-token'] || '').trim() || undefined;
+    const deleteFromS3 = req.body?.deleteFromS3 !== false;
+
+    const targetMes = sanitizeFilePart(rawMes, '');
+    const targetAnio = rawAnio.replace(/\D/g, '').slice(0, 4) || String(new Date().getFullYear());
+
+    if (!targetMes) {
+      return res.status(400).json({ success: false, message: 'Debes seleccionar un mes válido para archivar y descargar.' });
+    }
+
+    // 1. Verificar acceso activo a Google Drive ANTES de iniciar cualquier proceso o borrado
+    const resolvedToken = await resolveServerGoogleDriveAccessToken(preferredToken);
+    if (!resolvedToken) {
+      return res.status(428).json({
+        success: false,
+        needsGoogleDriveAuth: true,
+        message: 'Debes conectar tu cuenta de Google Drive primero para respaldar las cuentas antes de liberar AWS S3.',
+      });
+    }
+    let activeDriveToken = resolvedToken.token;
+
+    // 2. Filtrar cuentas firmadas del mes y año, ordenadas por Centro Operativo + Municipio A-Z
+    const currentDb = loadDatabase();
+    const matching = (currentDb.cuentasCargadas || [])
+      .filter((c) => {
+        const parsed = extractMonthAndYearFromPeriod(c.periodo || '');
+        const cMes = sanitizeFilePart(c.mesPeriodo || parsed.mes, '');
+        const cAnio = String(c.anioPeriodo || parsed.anio).trim();
+        return cMes === targetMes && cAnio === targetAnio;
+      })
+      .sort((a, b) => {
+        const rankDiff = getCentroOperativoRank(a.centroOperativo) - getCentroOperativoRank(b.centroOperativo);
+        if (rankDiff !== 0) return rankDiff;
+        return String(a.municipio || a.expendio || '').localeCompare(String(b.municipio || b.expendio || ''), 'es', {
+          sensitivity: 'base',
+        });
+      });
+
+    if (matching.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: `No hay cuentas de cobro firmadas cargadas para ${targetMes} ${targetAnio}.`,
+      });
+    }
+
+    // 3. Garantizar estructura en Google Drive: Cuentas de Cobro Firmadas - CAMARCA 4-72 / {ANIO} / {MES}
+    let driveFolders;
+    try {
+      driveFolders = await ensureMonthlySignedAccountsDriveFolder(activeDriveToken, targetAnio, targetMes);
+    } catch (folderErr: any) {
+      if (folderErr?.status === 401) {
+        const refreshed = await refreshServerDriveToken();
+        if (refreshed.success && refreshed.accessToken) {
+          activeDriveToken = refreshed.accessToken;
+          driveFolders = await ensureMonthlySignedAccountsDriveFolder(activeDriveToken, targetAnio, targetMes);
+        } else {
+          return res.status(428).json({
+            success: false,
+            needsGoogleDriveAuth: true,
+            message: 'Tu sesión de Google Drive expiró. Vuelve a conectar Google Drive e intenta nuevamente.',
+          });
+        }
+      } else {
+        throw folderErr;
+      }
+    }
+
+    const zip = new JSZip();
+    const dbUpdates = new Map<
+      string,
+      {
+        driveFileId: string;
+        driveUrl: string;
+        driveFolderPath: string;
+        storageLocation: 'drive' | 's3' | 'local';
+        clearS3: boolean;
+        fileName: string;
+        fileSizeBytes: number;
+        archivedAt: string;
+      }
+    >();
+
+    let subidasDrive = 0;
+    let yaEnDrive = 0;
+    let eliminadasS3 = 0;
+    let agregadasZip = 0;
+    const errores: Array<{ id: string; municipio: string; error: string }> = [];
+
+    // 4. Procesar cuenta por cuenta con garantía CERO PÉRDIDA
+    for (let idx = 0; idx < matching.length; idx++) {
+      const cuenta = matching[idx];
+      const municipioLabel = (cuenta.municipio || cuenta.expendio || 'EXPENDIO').trim().toUpperCase();
+      const centroLabel = sanitizeFilePart(cuenta.centroOperativo || 'SIN_CENTRO', 'SIN_CENTRO');
+
+      try {
+        const binary = await loadSignedCuentaBinary(cuenta, activeDriveToken);
+        if (!binary || binary.needsDriveAuth || !binary.buffer || binary.buffer.length === 0) {
+          errores.push({
+            id: cuenta.id,
+            municipio: municipioLabel,
+            error: 'No se pudo leer el archivo fuente desde AWS S3 ni Google Drive.',
+          });
+          continue;
+        }
+
+        // Garantizar que el archivo sea PDF ultracomprimido con OCR (convierte cuentas legacy JPEG al vuelo)
+        let pdfBuffer = binary.buffer;
+        const isAlreadyPdf = pdfBuffer.subarray(0, 4).toString('utf8') === '%PDF';
+        if (!isAlreadyPdf) {
+          const converted = await buildUltraCompressedOcrPdf({
+            inputImageBuffer: pdfBuffer,
+            ocrText: cuenta.textoOcr || '',
+            metadata: {
+              municipio: municipioLabel,
+              encargado: cuenta.encargado || '',
+              cedula: cuenta.cedula || '',
+              periodo: cuenta.periodo || `${targetMes} ${targetAnio}`,
+              centroOperativo: cuenta.centroOperativo,
+              valor: cuenta.monto,
+            },
+          });
+          pdfBuffer = converted.pdfBuffer;
+        }
+
+        const pdfFileName = buildSignedCuentaPdfFilename({
+          municipio: municipioLabel,
+          cedula: cuenta.cedula || '',
+          mes: targetMes,
+          anio: targetAnio,
+        });
+
+        let verifiedDriveFileId = cuenta.driveFileId || '';
+        let verifiedDriveUrl = cuenta.driveUrl || '';
+
+        const needsDriveUpload = !verifiedDriveFileId || cuenta.driveFolderPath !== driveFolders.folderPath || Boolean(cuenta.s3Key);
+
+        if (needsDriveUpload) {
+          const uploaded = await uploadOrUpdatePdfInDriveFolder({
+            accessToken: activeDriveToken,
+            folderId: driveFolders.monthFolder.id,
+            fileName: pdfFileName,
+            pdfBuffer,
+            description: `Cuenta de Cobro Firmada | ${municipioLabel} | CC ${cuenta.cedula} | ${targetMes} ${targetAnio} | Centro: ${cuenta.centroOperativo || 'N/A'}`,
+          });
+          verifiedDriveFileId = uploaded.id;
+          verifiedDriveUrl = uploaded.webViewLink || `https://drive.google.com/file/d/${uploaded.id}/view`;
+          subidasDrive++;
+        } else {
+          yaEnDrive++;
+        }
+
+        if (!verifiedDriveFileId) {
+          errores.push({
+            id: cuenta.id,
+            municipio: municipioLabel,
+            error: 'Google Drive no devolvió un ID de archivo confirmado. Se conservó intacto en AWS S3.',
+          });
+          continue;
+        }
+
+        // Incluir en el ZIP organizado por carpeta de Centro Operativo para orden exacto
+        const orderPrefix = String(idx + 1).padStart(3, '0');
+        zip.file(`${centroLabel}/${orderPrefix}_${pdfFileName}`, pdfBuffer);
+        agregadasZip++;
+
+        // REGLA CRÍTICA CERO PÉRDIDA:
+        // Solo borrar de AWS S3 DESPUÉS de confirmar driveFileId en Google Drive y agregar al ZIP
+        let clearS3 = false;
+        if (deleteFromS3 && cuenta.s3Key) {
+          const deleted = await deletePhotoFromS3Bucket(cuenta.s3Key, cuenta.s3Bucket);
+          if (deleted) {
+            eliminadasS3++;
+            clearS3 = true;
+          } else {
+            // Si el borrado falló por error transitorio de S3, no perdemos nada y el archivo sigue respaldado en Drive
+            console.warn(`[ArchiveMonth] No se pudo borrar objeto S3 ${cuenta.s3Key}, se conserva referencia.`);
+          }
+        }
+
+        // Limpiar archivo local legacy si existía y ya fue archivado en Drive
+        if (deleteFromS3) {
+          const localPath = resolveLocalScannedFilePath(cuenta.fotoUrl);
+          if (localPath) {
+            try {
+              fs.unlinkSync(localPath);
+            } catch {}
+          }
+        }
+
+        dbUpdates.set(cuenta.id, {
+          driveFileId: verifiedDriveFileId,
+          driveUrl: verifiedDriveUrl,
+          driveFolderPath: driveFolders.folderPath,
+          storageLocation: clearS3 || !cuenta.s3Key ? 'drive' : 's3',
+          clearS3,
+          fileName: pdfFileName,
+          fileSizeBytes: pdfBuffer.length,
+          archivedAt: new Date().toISOString(),
+        });
+      } catch (itemErr: any) {
+        console.error(`[ArchiveMonth] Error procesando cuenta ${cuenta.id} (${municipioLabel}):`, itemErr);
+        errores.push({
+          id: cuenta.id,
+          municipio: municipioLabel,
+          error: itemErr?.message || 'Error inesperado al archivar en Drive.',
+        });
+      }
+    }
+
+    if (agregadasZip === 0) {
+      return res.status(500).json({
+        success: false,
+        message: 'No se pudo procesar ninguna cuenta para generar el ZIP. No se eliminó ningún archivo de AWS S3.',
+        errores,
+      });
+    }
+
+    // 5. Persistir en la base de datos los registros confirmados en Google Drive
+    await mutateDatabase((database) => {
+      if (!Array.isArray(database.cuentasCargadas)) return;
+      for (const c of database.cuentasCargadas) {
+        const upd = dbUpdates.get(c.id);
+        if (!upd) continue;
+        c.driveFileId = upd.driveFileId;
+        c.driveUrl = upd.driveUrl;
+        c.driveFolderPath = upd.driveFolderPath;
+        c.storageLocation = upd.storageLocation;
+        c.mimeType = 'application/pdf';
+        c.fileName = upd.fileName;
+        c.fileSizeBytes = upd.fileSizeBytes;
+        c.archivedAt = upd.archivedAt;
+        c.fotoUrl = `/api/cuentas-cargadas/${encodeURIComponent(c.id)}/archivo`;
+        c.imagenEscaneadaUrl = c.fotoUrl;
+        if (upd.clearS3) {
+          delete c.s3Key;
+          delete c.s3Bucket;
+        }
+      }
+    }, { immediateCloudSync: true });
+
+    // 6. Empaquetar y devolver el ZIP mensual junto con cabecera de resumen detallado
+    const zipBuffer = await zip.generateAsync({
+      type: 'nodebuffer',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    });
+
+    const summaryPayload = {
+      mes: targetMes,
+      anio: targetAnio,
+      totalCuentas: matching.length,
+      agregadasZip,
+      subidasDrive,
+      yaEnDrive,
+      eliminadasS3,
+      totalErrores: errores.length,
+      errores: errores.slice(0, 20),
+      driveFolderPath: `${SIGNED_CUENTAS_DRIVE_ROOT} / ${targetAnio} / ${targetMes}`,
+      driveFolderUrl:
+        driveFolders.monthFolder.webViewLink ||
+        `https://drive.google.com/drive/folders/${driveFolders.monthFolder.id}`,
+    };
+
+    const encodedSummary = Buffer.from(JSON.stringify(summaryPayload), 'utf-8').toString('base64');
+    const zipFilename = `Cuentas_Firmadas_${targetMes}_${targetAnio}.zip`;
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
+    res.setHeader('X-Archive-Summary', encodedSummary);
+    res.setHeader('Access-Control-Expose-Headers', 'X-Archive-Summary, Content-Disposition');
+    return res.send(zipBuffer);
+  } catch (err: any) {
+    console.error('[ArchiveMonth] Error archivando y descargando cuentas mensuales:', err);
+    return res.status(500).json({
+      success: false,
+      message: `Error al archivar en Google Drive y generar el ZIP: ${err.message}`,
+    });
+  }
+});
+
+// Re-analizar con IA una cuenta ya cargada (soporta S3, Google Drive y archivos locales en PDF o JPG)
 app.post('/api/admin/cuentas-cargadas/:id/re-analizar-ia', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
@@ -9807,13 +10573,18 @@ app.post('/api/admin/cuentas-cargadas/:id/re-analizar-ia', requireAdmin, async (
       return res.status(404).json({ success: false, message: 'Cuenta cargada no encontrada.' });
     }
 
-    const filename = path.basename(cuenta.fotoUrl);
-    const fullPath = path.join(scannedDir, filename);
-    if (!fs.existsSync(fullPath)) {
-      return res.status(404).json({ success: false, message: 'Archivo de imagen no encontrado en servidor.' });
+    const preferredDriveToken = String(req.headers['x-google-access-token'] || '').trim() || undefined;
+    const binary = await loadSignedCuentaBinary(cuenta, preferredDriveToken);
+    if (!binary || binary.needsDriveAuth || !binary.buffer || binary.buffer.length === 0) {
+      return res.status(binary?.needsDriveAuth ? 428 : 404).json({
+        success: false,
+        needsGoogleDriveAuth: Boolean(binary?.needsDriveAuth),
+        message: binary?.needsDriveAuth
+          ? 'Conecta Google Drive para re-analizar esta cuenta archivada.'
+          : 'Archivo de cuenta firmada no encontrado en S3, Google Drive ni servidor.',
+      });
     }
 
-    const imageBuffer = fs.readFileSync(fullPath);
     const cleanDigits = (s?: string) => (s || '').replace(/[^0-9]/g, '');
     const cleanMunicipio = (cuenta.municipio || cuenta.expendio || 'ARAUCA').trim().toUpperCase();
 
@@ -9840,11 +10611,18 @@ app.post('/api/admin/cuentas-cargadas/:id/re-analizar-ia', requireAdmin, async (
       centroOperativo: pagoRegistrado?.centroOperativo || expRegistrado?.centroOperativo || 'ARAUCA',
     };
 
-    const analisisIA = await analizarCuentaCobroConIA(imageBuffer, 'image/jpeg', datosEsperados);
+    const analisisConOcr = await analizarCuentaCobroConIA(binary.buffer, binary.contentType, datosEsperados);
+    const { textoOcrCompleto, ...analisisIA } = analisisConOcr;
 
     await mutateDatabase((database) => {
       const c = (database.cuentasCargadas || []).find((x) => x.id === id);
-      if (c) c.analisisIA = analisisIA;
+      if (c) {
+        c.analisisIA = analisisIA;
+        if (textoOcrCompleto && textoOcrCompleto.length >= 20) {
+          c.textoOcr = textoOcrCompleto;
+          c.ocrEngine = 'gemini';
+        }
+      }
       const p = (database.relacionPagos || []).find(
         (x) =>
           cleanDigits(x.cedula) === cleanDigits(cuenta.cedula) ||
@@ -9856,7 +10634,7 @@ app.post('/api/admin/cuentas-cargadas/:id/re-analizar-ia', requireAdmin, async (
     res.json({
       success: true,
       cloudPersisted: true,
-      data: { ...cuenta, analisisIA },
+      data: { ...cuenta, analisisIA, textoOcr: textoOcrCompleto || cuenta.textoOcr },
       analisisIA,
       message: `✓ Re-análisis con IA completado. ${analisisIA.resumen}`,
     });
@@ -11822,6 +12600,9 @@ app.delete('/api/admin/cuentas-cargadas/:id', requireAdmin, async (req, res) => 
 
   try {
     let fotoUrlToDelete = '';
+    let s3KeyToDelete = '';
+    let s3BucketToDelete: string | undefined;
+
     await mutateDatabase((db) => {
       if (!Array.isArray(db.cuentasCargadas)) db.cuentasCargadas = [];
 
@@ -11829,18 +12610,25 @@ app.delete('/api/admin/cuentas-cargadas/:id', requireAdmin, async (req, res) => 
       if (found?.fotoUrl) {
         fotoUrlToDelete = found.fotoUrl;
       }
+      if (found?.s3Key) {
+        s3KeyToDelete = found.s3Key;
+        s3BucketToDelete = found.s3Bucket;
+      }
       db.cuentasCargadas = db.cuentasCargadas.filter((c) => c.id !== id);
     }, { immediateCloudSync: true, throwOnCloudError: true });
 
-    // If local file exists, remove it
-    if (fotoUrlToDelete) {
-      const filename = path.basename(fotoUrlToDelete);
-      const filePath = path.join(scannedDir, filename);
-      if (fs.existsSync(filePath)) {
-        try {
-          fs.unlinkSync(filePath);
-        } catch (e) {}
-      }
+    if (s3KeyToDelete) {
+      try {
+        await deletePhotoFromS3Bucket(s3KeyToDelete, s3BucketToDelete);
+      } catch {}
+    }
+
+    // Si existía archivo local legacy, eliminarlo de forma segura dentro de scannedDir
+    const safeLocalPath = resolveLocalScannedFilePath(fotoUrlToDelete);
+    if (safeLocalPath) {
+      try {
+        fs.unlinkSync(safeLocalPath);
+      } catch {}
     }
 
     res.json({ success: true, cloudPersisted: true, message: 'Cuenta cargada eliminada correctamente.' });
@@ -11869,11 +12657,18 @@ app.get(['/api/admin/relacion-pagos', '/api/relacion-pagos'], async (req, res) =
 
     const updatedList = list.map((item) => {
       const valNum = Number(item.valorCancelar || (item as any).valorPagar) || 0;
-      const matchingCargada = cuentasCargadas.find(
-        (c) =>
-          String(c.cedula || '').replace(/[^0-9]/g, '') === String(item.cedula || '').replace(/[^0-9]/g, '') &&
-          String(c.periodo || '').toUpperCase().includes((item.mes || '').toUpperCase())
-      );
+      const itemMesAnio = extractRelacionPagoMesAnio(item);
+      const matchingCargada = cuentasCargadas.find((c) => {
+        if (String(c.cedula || '').replace(/[^0-9]/g, '') !== String(item.cedula || '').replace(/[^0-9]/g, '')) {
+          return false;
+        }
+        const parsed = extractMonthAndYearFromPeriod(c.periodo || '');
+        const cMes = sanitizeFilePart(c.mesPeriodo || parsed.mes, '');
+        const cAnio = String(c.anioPeriodo || parsed.anio).trim();
+        const mesOk = !itemMesAnio.mes || cMes === sanitizeFilePart(itemMesAnio.mes, '');
+        const anioOk = !itemMesAnio.ano || cAnio === itemMesAnio.ano;
+        return mesOk && anioOk;
+      });
       if (matchingCargada) {
         return {
           ...item,

@@ -10,6 +10,7 @@ import {
 } from '../types';
 import { CuentaCobroDocument } from './CuentaCobroDocument';
 import { ScannerCameraModal } from './ScannerCameraModal';
+import { CuentaFirmadaPdfModal } from './CuentaFirmadaPdfModal';
 import { CameraGpsCaptureModal } from './CameraGpsCaptureModal';
 import { getCurrentGpsLocation, stampPhotoWithWatermarkAndGps, GeoCoordinates } from '../utils/photoWatermarkGps';
 import { formatPesos, formatCuentaBancaria } from '../utils/formatters';
@@ -225,7 +226,7 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
 
   const [showDocModal, setShowDocModal] = useState<boolean>(false);
   const [showScannerModal, setShowScannerModal] = useState<boolean>(false);
-  const [viewingScannedPhotoUrl, setViewingScannedPhotoUrl] = useState<string | null>(null);
+  const [viewingScannedCuenta, setViewingScannedCuenta] = useState<CuentaCargadaExpendio | null>(null);
   const [viewingPhotoDetail, setViewingPhotoDetail] = useState<{ title: string; url: string } | null>(null);
 
   // Scanned accounts uploaded by this expendio
@@ -1791,7 +1792,7 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
                 onOpenDocModal={() => setShowDocModal(true)}
                 onOpenScannerModal={() => setShowScannerModal(true)}
                 cuentasCargadas={cuentasCargadas}
-                onViewScannedPhoto={(url) => setViewingScannedPhotoUrl(url)}
+                onViewScannedPhoto={(cuenta) => setViewingScannedCuenta(cuenta)}
                 isLight={isLight}
               />
             </div>
@@ -1975,23 +1976,18 @@ export const ExpendioPanel: React.FC<ExpendioPanelProps> = ({
         />
       )}
 
-      {/* Scanned Account Zoom & Inspection Modal */}
-      {viewingScannedPhotoUrl && (
-        <PhotoLightboxModal
-          isOpen={!!viewingScannedPhotoUrl}
-          onClose={() => setViewingScannedPhotoUrl(null)}
-          imageUrl={viewingScannedPhotoUrl}
-          title="Cuenta de Cobro Escaneada (Filtro Magia Pro)"
-          subtitle={`Expendio: ${expendio.localidad} | Cédula: ${expendio.cedula}`}
-          metadata={{
-            encargado: expendio.encargado,
-            cedula: expendio.cedula,
-            municipio: expendio.municipio,
-            direccion: expendio.direccionPunto,
-            telefono: expendio.telefonoPunto,
-          }}
-        />
-      )}
+      {/* Scanned Account PDF OCR Viewer Modal (S3 & Google Drive compatible) */}
+      <CuentaFirmadaPdfModal
+        isOpen={!!viewingScannedCuenta}
+        onClose={() => setViewingScannedCuenta(null)}
+        cuenta={viewingScannedCuenta}
+        title={
+          viewingScannedCuenta
+            ? `Cuenta Firmada PDF • ${viewingScannedCuenta.periodo}`
+            : undefined
+        }
+        allowDriveConnect={false}
+      />
     </div>
   );
 };

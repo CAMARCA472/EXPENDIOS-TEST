@@ -77,6 +77,7 @@ export const ScannerCameraModal: React.FC<ScannerCameraModalProps> = ({
 
   const [saving, setSaving] = useState<boolean>(false);
   const [successMsg, setSuccessMsg] = useState<string>('');
+  const [errorMsg, setErrorMsg] = useState<string>('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -201,9 +202,10 @@ export const ScannerCameraModal: React.FC<ScannerCameraModalProps> = ({
     if (!canvasRef.current) return;
     setSaving(true);
     setSuccessMsg('');
+    setErrorMsg('');
 
     try {
-      const processedDataUrl = canvasRef.current.toDataURL('image/jpeg', 0.92);
+      const processedDataUrl = canvasRef.current.toDataURL('image/jpeg', 0.9);
       const periodoFinal = `${mes} ${anio}`.toUpperCase();
 
       const payload = {
@@ -223,21 +225,28 @@ export const ScannerCameraModal: React.FC<ScannerCameraModalProps> = ({
 
       const data = await res.json();
       if (data.success) {
+        const kbLabel = data.compression?.pdfBytes
+          ? ` (${Math.max(1, Math.round(data.compression.pdfBytes / 1024))} KB)`
+          : '';
         if (data.data?.analisisIA?.hayNovedad) {
-          setSuccessMsg(`⚠️ Documento procesado con IA: Se detectaron novedades (${data.data.analisisIA.novedades.length}) en la cuenta/información. La administración revisará las novedades.`);
+          setSuccessMsg(
+            `⚠️ PDF ultracomprimido con OCR${kbLabel} guardado en AWS S3: Se detectaron ${data.data.analisisIA.novedades.length} novedad(es) para revisión administrativa.`
+          );
         } else {
-          setSuccessMsg(`✓ Cuenta de Cobro analizada con IA: Verificada y sincronizada con éxito en la base de datos.`);
+          setSuccessMsg(
+            `✓ PDF ultracomprimido con OCR${kbLabel} generado, auditado con IA y guardado en AWS S3 con éxito.`
+          );
         }
         onUploadSuccess(data.data);
         setTimeout(() => {
           onClose();
         }, 2200);
       } else {
-        alert(data.message || 'Error al guardar la cuenta de cobro.');
+        setErrorMsg(data.message || 'Error al generar el PDF OCR y guardar la cuenta de cobro.');
       }
     } catch (err: any) {
       console.error('Error al subir cuenta escaneada:', err);
-      alert('Error de conexión al guardar la cuenta.');
+      setErrorMsg('Error de conexión al guardar la cuenta en el servidor. Intenta nuevamente.');
     } finally {
       setSaving(false);
     }
@@ -258,7 +267,7 @@ export const ScannerCameraModal: React.FC<ScannerCameraModalProps> = ({
               <h3 className="font-bold text-base text-slate-100 flex items-center space-x-2">
                 <span>Cargar Cuenta de Cobro Firmada</span>
                 <span className="text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-700 px-2 py-0.5 rounded font-mono">
-                  Magia Pro B&N
+                  Magia Pro PDF + OCR
                 </span>
               </h3>
               <p className="text-xs text-slate-400">
@@ -523,15 +532,25 @@ export const ScannerCameraModal: React.FC<ScannerCameraModalProps> = ({
                 </div>
               )}
 
+              {/* Error Notification */}
+              {errorMsg && (
+                <div className="p-3 bg-rose-950/60 border border-rose-800 text-rose-300 rounded-xl text-xs flex items-center space-x-2">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
               {/* Action Buttons */}
               <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={() => {
+                    setErrorMsg('');
                     setMode('camera');
                     startCamera();
                   }}
-                  className="w-full sm:w-auto bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold py-2.5 px-4 rounded-xl text-xs cursor-pointer border border-slate-700"
+                  className="w-full sm:w-auto bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold py-2.5 px-4 rounded-xl text-xs cursor-pointer border border-slate-700 disabled:opacity-50"
                 >
                   Volver a Tomar Foto
                 </button>
@@ -540,10 +559,10 @@ export const ScannerCameraModal: React.FC<ScannerCameraModalProps> = ({
                   type="button"
                   disabled={saving}
                   onClick={handleSaveScannedAccount}
-                  className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black py-2.5 px-6 rounded-xl shadow-xl text-xs flex items-center justify-center space-x-2 cursor-pointer transition-all hover:scale-105"
+                  className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black py-2.5 px-6 rounded-xl shadow-xl text-xs flex items-center justify-center space-x-2 cursor-pointer transition-all hover:scale-105 disabled:opacity-60"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>{saving ? 'Guardando en Base de Datos...' : 'Confirmar y Guardar Cuenta'}</span>
+                  <span>{saving ? 'Comprimiendo PDF con OCR y guardando...' : 'Confirmar y Guardar en PDF OCR'}</span>
                 </button>
               </div>
             </div>

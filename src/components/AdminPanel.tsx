@@ -39,7 +39,10 @@ import {
   DiscrepanciaValorItem,
   ResolucionDiscrepanciasModo,
   ValidacionManualValorDecision,
+  CuentaCargadaExpendio,
 } from '../types';
+import { CuentaFirmadaPdfModal } from './CuentaFirmadaPdfModal';
+import { DescargaMensualDriveZipModal } from './DescargaMensualDriveZipModal';
 import { calcularMultiploSuperior50 } from '../utils/billingMath';
 import { downloadAuthenticatedFile } from '../utils/downloadHelper';
 import {
@@ -154,6 +157,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
   const [showEliminarBaseDatosModal, setShowEliminarBaseDatosModal] = useState<boolean>(false);
   const [showResetTotalModal, setShowResetTotalModal] = useState<boolean>(false);
   const [showErrorCenterModal, setShowErrorCenterModal] = useState<boolean>(false);
+  const [cuentasCargadasAdmin, setCuentasCargadasAdmin] = useState<CuentaCargadaExpendio[]>([]);
+  const [viewingSignedCuentaAdmin, setViewingSignedCuentaAdmin] = useState<CuentaCargadaExpendio | null>(null);
+  const [showArchiveMonthModalAdmin, setShowArchiveMonthModalAdmin] = useState<boolean>(false);
   const [storageSummary, setStorageSummary] = useState<{
     firebaseStatus?: string;
     firebaseUsedGB?: string;
@@ -549,12 +555,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
         ? { Authorization: `Bearer ${activeToken}`, 'x-session-token': activeToken }
         : {};
 
-      const [resExp, resHist, resPagos, resConfig, resMonitoring] = await Promise.all([
+      const [resExp, resHist, resPagos, resConfig, resMonitoring, resCuentasCargadas] = await Promise.all([
         fetch(`/api/expendios?_t=${Date.now()}`, { cache: 'no-store', headers: authHeaders }),
         fetch(`/api/admin/historial?_t=${Date.now()}`, { cache: 'no-store', headers: authHeaders }),
         fetch(`/api/admin/relacion-pagos?_t=${Date.now()}`, { cache: 'no-store', headers: authHeaders }),
         fetch(`/api/config?_t=${Date.now()}`, { cache: 'no-store', headers: authHeaders }),
-        fetch(`/api/system/sync-monitoring?_t=${Date.now()}`, { cache: 'no-store', headers: authHeaders })
+        fetch(`/api/system/sync-monitoring?_t=${Date.now()}`, { cache: 'no-store', headers: authHeaders }),
+        fetch(`/api/cuentas-cargadas?_t=${Date.now()}`, { cache: 'no-store', headers: authHeaders }),
       ]);
 
       if (resExp.status === 401) {
@@ -573,6 +580,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
       const dataPagos = await safeFetchJson(resPagos);
       const dataConfig = await safeFetchJson(resConfig);
       const dataMonitoring = await safeFetchJson(resMonitoring);
+      const dataCuentasCargadas = await safeFetchJson(resCuentasCargadas);
 
       let finalExpendios = dataExp.success && Array.isArray(dataExp.data) ? dataExp.data : [];
       let finalHistorial = dataHist.success && Array.isArray(dataHist.data) ? dataHist.data : [];
@@ -601,6 +609,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
 
       setExpendios(finalExpendios);
       setHistorial(finalHistorial);
+      if (dataCuentasCargadas.success && Array.isArray(dataCuentasCargadas.data)) {
+        setCuentasCargadasAdmin(dataCuentasCargadas.data);
+      }
       if (dataPagos.success) setRelacionPagosData(dataPagos.data);
       if (dataConfig.success && dataConfig.data) {
         setSystemConfig(dataConfig.data);
@@ -3108,9 +3119,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
                   <span>Historial de Cuentas de Cobro y Registros</span>
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Búsqueda, filtrado avanzado por meses y años, gestión, visualización y descarga de cobros históricos.
+                  Búsqueda, filtrado avanzado por meses y años, visualización de cuentas firmadas en PDF (OCR) y descarga mensual a Google Drive.
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowArchiveMonthModalAdmin(true)}
+                className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs py-2 px-4 rounded-xl border border-emerald-500/60 shadow-lg shadow-emerald-950/40 flex items-center space-x-2 cursor-pointer transition-colors shrink-0"
+                title="Respaldar cuentas firmadas del mes en Google Drive (Año/Mes), descargar ZIP y liberar AWS S3"
+              >
+                <FolderArchive className="w-4 h-4" />
+                <span>Descargar Cuentas Firmadas del Mes (Drive + ZIP)</span>
+              </button>
             </div>
 
           {/* Advanced Search & Filter Bar by Month, Year, Search and Type */}
@@ -3321,6 +3341,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
                 {historialFiltrado.length > 0 ? (
                   historialFiltrado.map((item) => {
                     const isSelected = selectedHistorialIds.includes(item.id);
+                    const cleanCed = String(item.cedula || item.cuentaData?.cedula || '').replace(/\D/g, '');
+                    const itemPerNorm = String(item.periodo || item.cuentaData?.periodo || '')
+                      .trim()
+                      .toUpperCase()
+                      .normalize('NFD')
+                      .replace(/[\u0300-\u036f]/g, '');
+                    const signedCuenta = cuentasCargadasAdmin.find((c) => {
+                      if (item.cuentaCargadaId && c.id === item.cuentaCargadaId) return true;
+                      const cCed = String(c.cedula || '').replace(/\D/g, '');
+                      if (!cleanCed || cCed !== cleanCed) return false;
+                      const cPerNorm = String(c.periodo || '')
+                        .trim()
+                        .toUpperCase()
+                        .normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '');
+                      return cPerNorm === itemPerNorm || (itemPerNorm && cPerNorm.includes(itemPerNorm)) || (cPerNorm && itemPerNorm.includes(cPerNorm));
+                    });
                     return (
                       <tr
                         key={item.id}
@@ -3397,6 +3434,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
                               <Eye className="w-3 h-3" />
                               <span>Ver Modelo</span>
                             </button>
+
+                            {signedCuenta && (
+                              <button
+                                type="button"
+                                onClick={() => setViewingSignedCuentaAdmin(signedCuenta)}
+                                className={`font-bold px-2 py-1 rounded-lg text-[11px] transition-colors cursor-pointer inline-flex items-center space-x-1 border ${
+                                  signedCuenta.storageLocation === 'drive'
+                                    ? 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border-sky-500/40'
+                                    : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
+                                }`}
+                                title={
+                                  signedCuenta.storageLocation === 'drive'
+                                    ? `Ver PDF Firmado desde Google Drive (${signedCuenta.driveFolderPath || ''})`
+                                    : 'Ver Cuenta Firmada PDF con OCR (AWS S3)'
+                                }
+                              >
+                                {signedCuenta.storageLocation === 'drive' ? (
+                                  <Cloud className="w-3 h-3" />
+                                ) : (
+                                  <FileText className="w-3 h-3" />
+                                )}
+                                <span>Ver PDF</span>
+                              </button>
+                            )}
 
                             <button
                               type="button"
@@ -5594,6 +5655,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ session }) => {
       <AdminErrorCenterModal
         isOpen={showErrorCenterModal}
         onClose={() => setShowErrorCenterModal(false)}
+      />
+
+      {/* Modal Visor de Cuenta Firmada PDF con OCR (AWS S3 y Google Drive) */}
+      <CuentaFirmadaPdfModal
+        isOpen={!!viewingSignedCuentaAdmin}
+        onClose={() => setViewingSignedCuentaAdmin(null)}
+        cuenta={viewingSignedCuentaAdmin}
+        allowDriveConnect={true}
+      />
+
+      {/* Modal Descarga Mensual de Cuentas Firmadas -> Google Drive + ZIP + Limpieza AWS S3 */}
+      <DescargaMensualDriveZipModal
+        isOpen={showArchiveMonthModalAdmin}
+        onClose={() => setShowArchiveMonthModalAdmin(false)}
+        initialMes={
+          filtroMes
+            ? (MESES_OPCIONES.find((m) => m.value === filtroMes)?.label || filtroMes).toUpperCase()
+            : undefined
+        }
+        initialAnio={filtroAnio || undefined}
+        onCompleted={() => {
+          fetchData();
+          setSyncStatusMsg('✓ Cuentas firmadas respaldadas en Google Drive, descargadas en ZIP y liberadas de AWS S3.');
+          setTimeout(() => setSyncStatusMsg(''), 9000);
+        }}
       />
     </div>
   );

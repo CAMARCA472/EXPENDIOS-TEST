@@ -65,7 +65,7 @@ interface ExpendioAccountsModuleProps {
   onOpenDocModal: () => void;
   onOpenScannerModal: () => void;
   cuentasCargadas: CuentaCargadaExpendio[];
-  onViewScannedPhoto: (url: string) => void;
+  onViewScannedPhoto: (cuenta: CuentaCargadaExpendio) => void;
   isLight?: boolean;
 }
 
@@ -480,7 +480,7 @@ export const ExpendioAccountsModule: React.FC<ExpendioAccountsModuleProps> = ({
                 <p className={`text-xs font-bold leading-relaxed ${
                   isLight ? 'text-slate-800' : 'text-slate-200'
                 }`}>
-                  Toma la foto de la cuenta de cobro física ya firmada. Se aplicará el filtro inteligente B/N CamScanner.
+                  Toma la foto de la cuenta de cobro física ya firmada. Se convertirá automáticamente a PDF ultracomprimido con lectura OCR y respaldo en la nube.
                 </p>
               </div>
 
@@ -500,12 +500,12 @@ export const ExpendioAccountsModule: React.FC<ExpendioAccountsModuleProps> = ({
                 <span className={`text-xs font-black uppercase block ${
                   isLight ? 'text-slate-900' : 'text-slate-200'
                 }`}>
-                  Cuentas Escaneadas Guardadas ({cuentasCargadas.length})
+                  Cuentas Firmadas en PDF Guardadas ({cuentasCargadas.length})
                 </span>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                   {cuentasCargadas.map((cuenta, idx) => (
                     <div
-                      key={idx}
+                      key={cuenta.id || idx}
                       className={`p-3 rounded-xl border flex items-center justify-between gap-2 text-xs ${
                         isLight ? 'bg-white border-slate-300 shadow-xs text-slate-900' : 'bg-slate-950 border-slate-800 text-slate-100'
                       }`}
@@ -518,21 +518,23 @@ export const ExpendioAccountsModule: React.FC<ExpendioAccountsModuleProps> = ({
                           }`}>
                             {cuenta.periodo}
                           </span>
-                          <span className={`text-[11px] font-semibold ${
+                          <span className={`text-[11px] font-semibold block truncate ${
                             isLight ? 'text-slate-700' : 'text-slate-400'
                           }`}>
                             {cuenta.fechaCargue}
+                            {cuenta.fileSizeBytes ? ` • PDF ${Math.max(1, Math.round(cuenta.fileSizeBytes / 1024))} KB` : ''}
+                            {cuenta.storageLocation === 'drive' ? ' • Drive' : cuenta.storageLocation === 's3' ? ' • Nube S3' : ''}
                           </span>
                         </div>
                       </div>
 
                       <button
                         type="button"
-                        onClick={() => onViewScannedPhoto(cuenta.imagenEscaneadaUrl)}
-                        className="p-1.5 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-xs font-black flex items-center space-x-1 cursor-pointer transition-colors"
+                        onClick={() => onViewScannedPhoto(cuenta)}
+                        className="p-1.5 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-xs font-black flex items-center space-x-1 cursor-pointer transition-colors shrink-0"
                       >
                         <Eye className="w-3.5 h-3.5" />
-                        <span>Ver</span>
+                        <span>Ver PDF</span>
                       </button>
                     </div>
                   ))}

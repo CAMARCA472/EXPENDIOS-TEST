@@ -428,8 +428,16 @@ export interface CuentaCargadaExpendio {
   mesPeriodo?: string;
   anioPeriodo?: string;
   periodo: string; // e.g. "FEBRERO 2026"
-  fotoUrl: string; // URL of scanned/processed image with Magic Pro filter
-  imagenEscaneadaUrl?: string; // Additional URL for scanned image
+  fotoUrl: string; // URL canónica de vista previa (PDF ultracomprimido o imagen legacy)
+  imagenEscaneadaUrl?: string; // Alias retrocompatible de URL de vista previa
+  mimeType?: string; // 'application/pdf' | 'image/jpeg'
+  fileName?: string; // Ej: Cuenta_Firmada_ARAUCA_123456_JULIO_2026.pdf
+  fileSizeBytes?: number;
+  textoOcr?: string; // Texto OCR extraído e incrustado en el PDF
+  ocrEngine?: string; // 'gemini-4-hydrogen' | 'tesseract' | 'none'
+  storageLocation?: 's3' | 'drive' | 'local';
+  s3Key?: string;
+  s3Bucket?: string;
   fechaCargue?: string;
   fechaCarga?: string;
   estado: 'Pendiente' | 'Aprobada' | 'Rechazada';
@@ -438,6 +446,8 @@ export interface CuentaCargadaExpendio {
   analisisIA?: AnalisisIACuentaCobro;
   driveUrl?: string;
   driveFileId?: string;
+  driveFolderPath?: string; // Ej: '2026/JULIO'
+  archivedAt?: string;
 }
 
 export interface PagoRelacionItem {
